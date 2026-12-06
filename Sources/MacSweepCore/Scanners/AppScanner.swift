@@ -223,15 +223,63 @@ public struct AppScanner: Sendable {
         return appIdentities.contains { procIdentity.matchesAppIdentity($0) }
     }
 
+    static func isAppBundleDirectory(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "app" else { return false }
+        return isBundleDirectory(url)
+    }
+
+    static func isBundleDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// Resolves a real `.app` bundle directory or a valid symbolic link whose resolved target is a real `.app`
+    /// bundle directory. Intended ONLY for `InstalledAppInventory` so valid symlinked apps (e.g. Homebrew,
+    /// Nix, external-volume links) do not have their data flagged as leftovers; `AppScanner` listing and
+    /// uninstall identity verification remain strictly `lstat`-based.
+    static func resolvedAppBundleDirectory(_ url: URL) -> URL? {
+        guard url.pathExtension.lowercased() == "app" else { return nil }
+        if isBundleDirectory(url) {
+            return url.resolvingSymlinksInPath().standardizedFileURL
+        }
+        guard isSymbolicLink(at: url) else { return nil }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        guard isAppBundleDirectory(resolved) else { return nil }
+        return resolved
+    }
+
+    static func applicationBundles(in root: URL, includeSymlinks: Bool = false) -> [URL] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+        guard isBundleDirectory(root), let entries = ScanDirectory.descendants(in: root, includingPropertiesForKeys: Array(keys)) else {
+            return []
+        }
+
+        var bundles: [URL] = []
+        for case let item as URL in entries {
+            if item.pathExtension.lowercased() == "app" {
+                // skipDescendants() on a symlink can skip enumeration of the next real directory.
+                if isAppBundleDirectory(item) {
+                    entries.skipDescendants()
+                    bundles.append(item)
+                } else if includeSymlinks, let resolved = resolvedAppBundleDirectory(item) {
+                    bundles.append(resolved)
+                }
+            } else if let values = try? item.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isPackage == true, values.isSymbolicLink != true {
+                entries.skipDescendants()
+            }
+        }
+        return bundles
+    }
+
     public func scanApplications(runningIDs: Set<String>? = nil) -> [AppItem] {
         let activeRunning = runningIDs ?? Self.runningBundleIDs()
         let runningBundlePaths = Self.runningAppBundlePaths()
         var discoveredURLs: [URL] = []
         var seenPaths = Set<String>()
-        let fm = FileManager.default
 
         func collectApps(in dir: URL, depth: Int) {
-            guard let items = try? fm.contentsOfDirectory(
+            guard let items = ScanDirectory.children(
                 at: dir,
                 includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
@@ -242,8 +290,7 @@ public struct AppScanner: Sendable {
             for item in items {
                 let path = item.standardizedFileURL.path
                 if item.pathExtension.lowercased() == "app" {
-                    if !seenPaths.contains(path) {
-                        seenPaths.insert(path)
+                    if Self.isAppBundleDirectory(item), seenPaths.insert(path).inserted {
                         discoveredURLs.append(item)
                     }
                     continue
@@ -296,8 +343,7 @@ public struct AppScanner: Sendable {
         let fm = FileManager.default
         guard appURL.isFileURL,
               !appURL.path.contains("\0"),
-              appURL.pathExtension.lowercased() == "app",
-              fm.fileExists(atPath: appURL.path) else {
+              Self.isAppBundleDirectory(appURL) else {
             return nil
         }
 
@@ -371,13 +417,10 @@ public struct AppScanner: Sendable {
             && Self.hasValidAppleSignature(at: appURL, expectedBundleID: bundleID)
         let isUserProtected = safetyGuard.isUserProtected(bundleID: bundleID, url: appURL)
         let requiresAdmin = safetyGuard.requiresAdmin(for: appURL)
-        let isSymlinkBundle = Self.isSymbolicLink(at: appURL)
         let stdAppPath = appURL.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
         let lowerBID = bundleID.lowercased()
-        let matchedByPath = !isSymlinkBundle
-            && activePaths.contains { $0 == stdAppPath || $0.hasPrefix(stdAppPath + "/") }
-        let canMatchRunningByID = !isSymlinkBundle
-            && (isAppleAppStoreApp || (teamID != nil && !lowerBID.hasPrefix("com.apple.") && lowerBID != "com.apple"))
+        let matchedByPath = activePaths.contains { $0 == stdAppPath || $0.hasPrefix(stdAppPath + "/") }
+        let canMatchRunningByID = (isAppleAppStoreApp || (teamID != nil && !lowerBID.hasPrefix("com.apple.") && lowerBID != "com.apple"))
             && !lowerBID.hasPrefix("unknown.")
             && Self.isInStandardApplicationsRoot(appURL)
         let isRunning: Bool
@@ -745,7 +788,6 @@ public struct AppScanner: Sendable {
         }
         let lowerTeam = team.lowercased()
         let lowerParentBID = parentBundleID.lowercased()
-        let fm = FileManager.default
         let searchRelDirs = [
             "Contents/MacOS",
             "Contents/Library/LoginItems",
@@ -761,7 +803,7 @@ public struct AppScanner: Sendable {
         for rel in searchRelDirs {
             let dirURL = appURL.appendingPathComponent(rel)
             guard !isSymbolicLink(at: dirURL),
-                  let items = try? fm.contentsOfDirectory(
+                  let items = ScanDirectory.children(
                     at: dirURL,
                     includingPropertiesForKeys: [.isSymbolicLinkKey],
                     options: [.skipsHiddenFiles]
@@ -927,37 +969,29 @@ public struct AppScanner: Sendable {
             URL(fileURLWithPath: "/System/Applications/Utilities"),
             URL(fileURLWithPath: "/System/Library/CoreServices"),
         ]
-        let fm = FileManager.default
         var ids = Set<String>()
         var pathsByID: [String: Set<String>] = [:]
 
-        func scan(_ dir: URL, depth: Int) {
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else { return }
-            for item in items {
-                if item.pathExtension.lowercased() == "app" {
-                    let stdPath = item.standardizedFileURL.path
-                    if let bid = (Bundle(url: item)?.infoDictionary?["CFBundleIdentifier"] as? String)?
+        for root in roots {
+            for item in applicationBundles(in: root) {
+                guard let bid = Bundle(url: item)?.bundleIdentifier?
                         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                       !bid.isEmpty, !bid.hasPrefix("unknown.") {
-                        ids.insert(bid)
-                        pathsByID[bid, default: []].insert(stdPath)
-                    }
-                    continue
-                }
-                if depth == 0 {
-                    let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey])
-                    if vals?.isDirectory == true, vals?.isPackage != true, vals?.isSymbolicLink != true {
-                        scan(item, depth: 1)
-                    }
-                }
+                      !bid.isEmpty, !bid.hasPrefix("unknown.") else { continue }
+                ids.insert(bid)
+                pathsByID[bid, default: []].insert(item.standardizedFileURL.path)
             }
         }
-        for root in roots { scan(root, depth: 0) }
         return (ids, pathsByID)
+    }
+
+    public static func hasOtherRegisteredCopy(bundleID: String, at url: URL) -> Bool {
+        guard !bundleID.hasPrefix("unknown.") else { return false }
+        let ownPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID).contains { other in
+            isAppBundleDirectory(other)
+                && other.resolvingSymlinksInPath().standardizedFileURL.path != ownPath
+                && Bundle(url: other)?.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame
+        }
     }
 
     /// Extracts verified `application-groups` owners for non-`/System/` apps present in

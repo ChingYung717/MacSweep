@@ -44,6 +44,7 @@ public struct RemovalReport: Sendable {
     public let needsAppManagementPermission: Bool
     public let usedFinderFallbackToAdmin: Bool
     public let cancelledByUser: Bool
+    public let completionUnconfirmed: Bool
 
     public init(
         succeededURLs: [URL],
@@ -52,7 +53,8 @@ public struct RemovalReport: Sendable {
         freedBytes: Int64,
         needsAppManagementPermission: Bool = false,
         usedFinderFallbackToAdmin: Bool = false,
-        cancelledByUser: Bool = false
+        cancelledByUser: Bool = false,
+        completionUnconfirmed: Bool = false
     ) {
         self.succeededURLs = succeededURLs
         self.failures = failures
@@ -61,10 +63,11 @@ public struct RemovalReport: Sendable {
         self.needsAppManagementPermission = needsAppManagementPermission
         self.usedFinderFallbackToAdmin = usedFinderFallbackToAdmin
         self.cancelledByUser = cancelledByUser
+        self.completionUnconfirmed = completionUnconfirmed
     }
 
     public var isFullSuccess: Bool {
-        failures.isEmpty && !cancelledByUser
+        failures.isEmpty && !cancelledByUser && !completionUnconfirmed
     }
 }
 
@@ -137,12 +140,12 @@ public struct RemovalEngine: Sendable {
         }
         guard !matching.isEmpty else { return [] }
 
-        for app in matching {
+        for app in matching where !Task.isCancelled {
             app.terminate()
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
+        while Date() < deadline && !Task.isCancelled {
             if matching.allSatisfy(\.isTerminated) {
                 return []
             }
@@ -151,7 +154,7 @@ public struct RemovalEngine: Sendable {
 
         var stillRunning: [String] = []
         for app in matching where !app.isTerminated {
-            if forceAfterTimeout {
+            if forceAfterTimeout && !Task.isCancelled {
                 app.forceTerminate()
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
@@ -191,6 +194,7 @@ public struct RemovalEngine: Sendable {
         var needsAppMgmt = false
         var usedFallback = false
         var cancelled = false
+        var completionUnconfirmed = false
 
         // Deduplicate by raw standardized path while preserving order.
         var seen = Set<String>()
@@ -202,6 +206,10 @@ public struct RemovalEngine: Sendable {
         // Phase 1: Validate & partition into normal vs privileged using scan-time expectedCanonicalParent.
         let homeTrashDir = URL(fileURLWithPath: safetyGuard.homeDirectoryPath).appendingPathComponent(".Trash")
         for target in uniqueTargets {
+            if Task.isCancelled {
+                cancelled = true
+                break
+            }
             let rawURL = target.url.standardizedFileURL
             switch safetyGuard.validateForRemoval(rawURL) {
             case .allowed:
@@ -247,7 +255,7 @@ public struct RemovalEngine: Sendable {
         let deferPkgForget = (mode == .permanent && !normalQueue.isEmpty && !packageIDsToForget.isEmpty)
         let initialPkgIDs = (mode == .permanent && failures.isEmpty && !deferPkgForget) ? packageIDsToForget : []
 
-        if !privilegedQueue.isEmpty || (!initialPkgIDs.isEmpty && allowElevation) {
+        if !cancelled && (!privilegedQueue.isEmpty || (!initialPkgIDs.isEmpty && allowElevation)) {
             runPrivilegedBatch(
                 queue: privilegedQueue,
                 mode: mode,
@@ -259,14 +267,19 @@ public struct RemovalEngine: Sendable {
                 freedBytes: &freedBytes,
                 needsAppMgmt: &needsAppMgmt,
                 usedFallback: &usedFallback,
-                cancelled: &cancelled
+                cancelled: &cancelled,
+                completionUnconfirmed: &completionUnconfirmed
             )
         }
 
         // Phase 3: Execute normal-permission items (only if user did not cancel elevation).
         var unexpectedElevatedQueue: [RemovalTarget] = []
-        if !cancelled {
+        if !cancelled && !completionUnconfirmed {
             for entry in normalQueue {
+                if Task.isCancelled {
+                    cancelled = true
+                    break
+                }
                 let target = entry.target
                 let rawURL = target.url.standardizedFileURL
 
@@ -355,7 +368,7 @@ public struct RemovalEngine: Sendable {
 
             // Phase 3b: Handle any normal items that unexpectedly returned EPERM (plus deferred pkgutil --forget).
             let finalPkgIDs = (mode == .permanent && deferPkgForget && failures.isEmpty) ? packageIDsToForget : []
-            if !unexpectedElevatedQueue.isEmpty || (!finalPkgIDs.isEmpty && allowElevation) {
+            if !cancelled && (!unexpectedElevatedQueue.isEmpty || (!finalPkgIDs.isEmpty && allowElevation)) {
                 runPrivilegedBatch(
                     queue: unexpectedElevatedQueue,
                     mode: mode,
@@ -367,7 +380,8 @@ public struct RemovalEngine: Sendable {
                     freedBytes: &freedBytes,
                     needsAppMgmt: &needsAppMgmt,
                     usedFallback: &usedFallback,
-                    cancelled: &cancelled
+                    cancelled: &cancelled,
+                    completionUnconfirmed: &completionUnconfirmed
                 )
             }
         }
@@ -378,9 +392,11 @@ public struct RemovalEngine: Sendable {
                 mode: mode,
                 itemCount: succeeded.count,
                 freedBytes: freedBytes,
-                removedPaths: succeeded.map(\.path)
+                removedPaths: succeeded.prefix(CleanupRecord.maxRecordedPaths).map(\.path)
             )
-            historyStore.append(record)
+            if !historyStore.append(record) {
+                warnings.append("Could not save cleanup history")
+            }
         }
 
         return RemovalReport(
@@ -390,7 +406,8 @@ public struct RemovalEngine: Sendable {
             freedBytes: freedBytes,
             needsAppManagementPermission: needsAppMgmt,
             usedFinderFallbackToAdmin: usedFallback,
-            cancelledByUser: cancelled
+            cancelledByUser: cancelled || Task.isCancelled,
+            completionUnconfirmed: completionUnconfirmed
         )
     }
 
@@ -405,8 +422,14 @@ public struct RemovalEngine: Sendable {
         freedBytes: inout Int64,
         needsAppMgmt: inout Bool,
         usedFallback: inout Bool,
-        cancelled: inout Bool
+        cancelled: inout Bool,
+        completionUnconfirmed: inout Bool
     ) {
+        guard !Task.isCancelled else {
+            cancelled = true
+            return
+        }
+        let failureCountBeforeBatch = failures.count
         // Re-verify scan-time expectedCanonicalParent immediately before running privileged batch.
         var validQueue: [RemovalTarget] = []
         validQueue.reserveCapacity(queue.count)
@@ -455,6 +478,7 @@ public struct RemovalEngine: Sendable {
                             expectedCanonicalParents: expectedParents
                         )
                     } catch PrivilegedError.finderAutomationDenied, PrivilegedError.finderOperationFailed {
+                        if Task.isCancelled { throw PrivilegedError.userCancelled }
                         usedFallback = true
                         // Only pass items that still exist (Finder may have partially moved some).
                         let remaining = privURLs.filter { Self.entryExists($0) }
@@ -471,12 +495,15 @@ public struct RemovalEngine: Sendable {
             case .permanent:
                 try privilegedExecutor.removePermanentlyPrivileged(
                     urls: privURLs,
-                    packageIDsToForget: packageIDs,
+                    packageIDsToForget: failures.isEmpty ? packageIDs : [],
                     expectedCanonicalParents: expectedParents
                 )
             }
         } catch PrivilegedError.userCancelled {
             cancelled = true
+        } catch PrivilegedError.completionUnconfirmed {
+            completionUnconfirmed = true
+            return
         } catch let PrivilegedError.commandFailed(detail) {
             batchError = PrivilegedError.commandFailed(detail: detail)
             batchOutput += "\n" + detail
@@ -522,6 +549,9 @@ public struct RemovalEngine: Sendable {
             }
         }
 
+        if let batchError, failures.count == failureCountBeforeBatch {
+            warnings.append(batchError.localizedDescription)
+        }
         if batchOutput.contains("chown-failed:") || batchOutput.contains("root-owned-trash:") {
             warnings.append("Some items moved to Trash kept root ownership; emptying Trash may ask for your password.")
         }

@@ -164,7 +164,7 @@ struct FileRowView: View {
                 }
 
                 if let sz = file.size {
-                    Text(ByteFormatter.format(sz))
+                    Text((file.sizeIsPartial ? "≥ " : "") + ByteFormatter.format(sz))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()

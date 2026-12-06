@@ -46,7 +46,8 @@ public struct DemoFixtureCatalog: Sendable, Equatable {
             homeDirectory: homeDirectoryURL,
             selfBundlePath: "/Applications/MacSweep.app",
             protectedPaths: prefs.protectedPaths,
-            protectedBundleIDs: prefs.protectedBundleIDs
+            protectedBundleIDs: prefs.protectedBundleIDs,
+            inspectAppBundleMetadata: false
         )
     }
 

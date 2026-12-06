@@ -14,7 +14,7 @@ func runLeftoverChecks(_ runner: CheckRunner) {
         let sysLib = sandbox.appendingPathComponent("SysLib")
 
         // Create 1 installed app: ActiveApp (com.acme.ActiveApp)
-        let activeApp = appsDir.appendingPathComponent("ActiveApp.app/Contents")
+        let activeApp = appsDir.appendingPathComponent("Vendor/Suite/ActiveApp.app/Contents")
         try fm.createDirectory(at: activeApp, withIntermediateDirectories: true)
         let infoPlist: [String: Any] = [
             "CFBundleIdentifier": "com.acme.ActiveApp",
@@ -24,11 +24,54 @@ func runLeftoverChecks(_ runner: CheckRunner) {
         try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
             .write(to: activeApp.appendingPathComponent("Info.plist"))
 
+        // A real app outside the supplied search roots is provided by the external discovery source.
+        let externalApp = sandbox.appendingPathComponent("External/ExternalApp.app")
+        let externalContents = externalApp.appendingPathComponent("Contents")
+        try fm.createDirectory(at: externalContents, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.acme.external", "CFBundleName": "ExternalApp"],
+            format: .xml, options: 0
+        ).write(to: externalContents.appendingPathComponent("Info.plist"))
+
+        let helperApp = externalApp.appendingPathComponent("Contents/Applications/FinderHelper.app")
+        let helperContents = helperApp.appendingPathComponent("Contents")
+        try fm.createDirectory(at: helperContents, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.acme.finderhelper", "CFBundleName": "FinderHelper"],
+            format: .xml, options: 0
+        ).write(to: helperContents.appendingPathComponent("Info.plist"))
+        let spotlightInventory = InstalledAppInventory.build(searchRoots: [], additionalAppURLs: [helperApp, externalApp])
+        try runner.expect(spotlightInventory.bundleIDs.contains("com.acme.finderhelper"))
+        try runner.expect(!spotlightInventory.appNames.contains("finderhelper"))
+        try runner.expect(!spotlightInventory.containmentNames.contains("finderhelper"))
+
+        let symlink = appsDir.appendingPathComponent("ExternalLink.app")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: externalApp)
+        let brokenSymlink = appsDir.appendingPathComponent("BrokenLink.app")
+        try fm.createSymbolicLink(at: brokenSymlink, withDestinationURL: sandbox.appendingPathComponent("Nonexistent/GhostApp.app"))
+        let notAnAppDir = sandbox.appendingPathComponent("NotAnAppDir")
+        try fm.createDirectory(at: notAnAppDir, withIntermediateDirectories: true)
+        let badTargetSymlink = appsDir.appendingPathComponent("BadTargetLink.app")
+        try fm.createSymbolicLink(at: badTargetSymlink, withDestinationURL: notAnAppDir)
+
+        let rootedInventory = InstalledAppInventory.build(searchRoots: [appsDir])
+        try runner.expect(rootedInventory.bundleIDs.contains("com.acme.activeapp"))
+        try runner.expect(rootedInventory.bundleIDs.contains("com.acme.external"), "Valid app symlink should protect its real target's data in InstalledAppInventory")
+        try runner.expect(!rootedInventory.appNames.contains("externallink"), "App symlink alias name must not be indexed")
+        try runner.expect(!rootedInventory.appNames.contains("brokenlink") && !rootedInventory.appNames.contains("ghostapp"), "Broken app symlink must be ignored")
+        try runner.expect(!rootedInventory.appNames.contains("badtargetlink") && !rootedInventory.appNames.contains("notanappdir"), "Symlink to non-.app dir must be ignored")
+        let appScanner = AppScanner(searchRoots: [appsDir], safetyGuard: SafetyGuard(homeDirectory: sandbox))
+        try runner.expect(appScanner.inspectApp(at: symlink) == nil, "AppScanner must still reject symlink .app")
+        try runner.expect(!appScanner.scanApplications(runningIDs: []).contains(where: { $0.url.lastPathComponent == "ExternalLink.app" }),
+                          "AppScanner list must still exclude symlink .app")
+
         // Populate mock Library folders
         let dirs: [URL] = [
             // Belongs to installed ActiveApp -> MUST NOT be flagged
             userLib.appendingPathComponent("Caches/com.acme.ActiveApp"),
             userLib.appendingPathComponent("Application Support/ActiveApp"),
+            userLib.appendingPathComponent("Containers/com.acme.external"),
+            userLib.appendingPathComponent("Application Support/ExternalApp"),
             // Apple & CLI -> MUST NOT be flagged
             userLib.appendingPathComponent("Caches/com.apple.Safari"),
             userLib.appendingPathComponent("Application Support/Homebrew"),
@@ -61,7 +104,7 @@ func runLeftoverChecks(_ runner: CheckRunner) {
 
         let sg = SafetyGuard(homeDirectory: sandbox)
         let index = LibraryIndex.build(userLibraryURL: userLib, systemLibraryURL: sysLib, safetyGuard: sg)
-        let inventory = InstalledAppInventory.build(searchRoots: [appsDir], libraryIndex: index)
+        let inventory = InstalledAppInventory.build(searchRoots: [appsDir], libraryIndex: index, additionalAppURLs: [externalApp])
         let scanner = LeftoverScanner(safetyGuard: sg)
 
         // Verify generic tail fallback display names & noise filters
@@ -71,7 +114,8 @@ func runLeftoverChecks(_ runner: CheckRunner) {
         let groups = scanner.scan(index: index, inventory: inventory)
 
         // Check installed/Apple/CLI/alive-LaunchAgent are excluded
-        try runner.expect(!groups.contains(where: { $0.id.contains("activeapp") }), "Installed app must not appear as leftover")
+        try runner.expect(!groups.contains(where: { $0.id.contains("activeapp") || $0.id.contains("external") }),
+                          "Installed apps must not appear as leftovers")
         try runner.expect(!groups.contains(where: { $0.id.contains("apple") }), "Apple items must not appear")
         try runner.expect(!groups.contains(where: { $0.id.contains("homebrew") || $0.id.contains("docker") }), "CLI dirs must not appear")
         try runner.expect(!groups.contains(where: { $0.id.contains("com.cli.alive") }), "LaunchAgent with existing binary must not appear")
@@ -80,13 +124,14 @@ func runLeftoverChecks(_ runner: CheckRunner) {
         let oldNote = groups.first(where: { $0.id == "com.deleted.oldnote" })
         try runner.expect(oldNote != nil, "Uninstalled reverse-DNS app should be found")
         try runner.expectEqual(oldNote?.confidence, .high)
-        try runner.expectEqual(oldNote?.isChecked, true)
+        try runner.expectEqual(oldNote?.isChecked, false, "An inventory miss alone must not select app data")
         try runner.expectEqual(oldNote?.files.count, 3, "Caches + SavedState + Preferences should group together")
 
         // Check orphaned LaunchAgent
         let deadGroup = groups.first(where: { $0.id == "com.ghost.deadagent" })
         try runner.expect(deadGroup != nil, "Orphaned LaunchAgent should be flagged")
         try runner.expectEqual(deadGroup?.confidence, .high)
+        try runner.expectEqual(deadGroup?.isChecked, true)
 
         // Check medium-confidence plain folder is UNCHECKED by default
         let mystery = groups.first(where: { $0.id == "mysterytooldata" })
@@ -148,5 +193,125 @@ func runLeftoverChecks(_ runner: CheckRunner) {
             inventory: InstalledAppInventory.build(searchRoots: [], libraryIndex: idxB)
         )
         try runner.expectEqual(leftB.count, 0, "Intermediate Library symlinks must yield 0 leftover groups")
+    }
+
+    runner.run("S1: Orphaned LaunchAgents are not suppressed by substring containment of installed app names") {
+        let sandbox = try runner.makeTempSandbox(prefix: "leftover-s1-orphan-launch")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fm = FileManager.default
+        let appsDir = sandbox.appendingPathComponent("Apps")
+        let userLib = sandbox.appendingPathComponent("UserLib")
+        let sysLib = sandbox.appendingPathComponent("SysLib")
+        let laDir = userLib.appendingPathComponent("LaunchAgents")
+        try fm.createDirectory(at: laDir, withIntermediateDirectories: true)
+
+        // Installed app: BaiduNetdisk.app (com.baidu.netdisk) -> containmentNames includes "baidunetdisk"
+        let baiduContents = appsDir.appendingPathComponent("BaiduNetdisk.app/Contents")
+        try fm.createDirectory(at: baiduContents, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "com.baidu.netdisk",
+                "CFBundleName": "BaiduNetdisk",
+                "CFBundleExecutable": "BaiduNetdisk",
+            ],
+            format: .xml, options: 0
+        ).write(to: baiduContents.appendingPathComponent("Info.plist"))
+
+        // 1. Orphaned reverse-DNS LaunchAgent with same vendor & product containing installed app name
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "com.baidu.baidunetdisk-mac",
+                "Program": "/nonexistent/path/BaiduNetdiskOld",
+            ],
+            format: .xml, options: 0
+        ).write(to: laDir.appendingPathComponent("com.baidu.baidunetdisk-mac.plist"))
+
+        // 2. Orphaned reverse-DNS LaunchAgent from different vendor containing installed app name -> high & checked
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "com.legacy.baidunetdisk-helper",
+                "Program": "/nonexistent/path/LegacyHelper",
+            ],
+            format: .xml, options: 0
+        ).write(to: laDir.appendingPathComponent("com.legacy.baidunetdisk-helper.plist"))
+
+        // 3. Orphaned plain-name LaunchAgent containing installed app name -> high & checked
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "BaiduNetdiskUpdater",
+                "Program": "/nonexistent/path/BaiduNetdiskUpdater",
+            ],
+            format: .xml, options: 0
+        ).write(to: laDir.appendingPathComponent("BaiduNetdiskUpdater.plist"))
+
+        // 4. Orphaned LaunchAgent explicitly declaring AssociatedBundleIdentifiers for installed app -> owned, excluded
+        try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "com.legacy.owned-agent",
+                "Program": "/nonexistent/path/OwnedAgent",
+                "AssociatedBundleIdentifiers": ["com.baidu.netdisk"],
+            ],
+            format: .xml, options: 0
+        ).write(to: laDir.appendingPathComponent("com.legacy.owned-agent.plist"))
+
+        let sg = SafetyGuard(homeDirectory: sandbox)
+        let index = LibraryIndex.build(userLibraryURL: userLib, systemLibraryURL: sysLib, safetyGuard: sg)
+        let inventory = InstalledAppInventory.build(searchRoots: [appsDir], libraryIndex: index)
+        try runner.expect(inventory.containmentNames.contains("baidunetdisk"))
+
+        let groups = LeftoverScanner(safetyGuard: sg).scan(index: index, inventory: inventory)
+        try runner.expect(groups.contains(where: { $0.id == "com.baidu.baidunetdisk-mac" }),
+                          "S1: Orphaned reverse-DNS LaunchAgent containing installed app name must be reported")
+
+        let legacy = groups.first(where: { $0.id == "com.legacy.baidunetdisk-helper" })
+        try runner.expect(legacy != nil, "S1: Cross-vendor orphaned reverse-DNS LaunchAgent must be reported")
+        try runner.expectEqual(legacy?.confidence, .high)
+        try runner.expectEqual(legacy?.isChecked, true)
+
+        let plain = groups.first(where: { $0.id == "baidunetdiskupdater" })
+        try runner.expect(plain != nil, "S1: Orphaned plain-name LaunchAgent containing installed app name must be reported")
+        try runner.expectEqual(plain?.confidence, .high)
+        try runner.expectEqual(plain?.isChecked, true)
+
+        try runner.expect(!groups.contains(where: { $0.id == "com.legacy.owned-agent" }),
+                          "LaunchAgent with matching AssociatedBundleIdentifiers should remain excluded")
+    }
+
+    runner.run("S2: Running system helper process names must not pollute containmentNames or hide unrelated leftovers") {
+        let sandbox = try runner.makeTempSandbox(prefix: "leftover-s2-running-pollution")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let fm = FileManager.default
+        let userLib = sandbox.appendingPathComponent("UserLib")
+        let sysLib = sandbox.appendingPathComponent("SysLib")
+
+        let runningOnlyInventory = InstalledAppInventory.build(searchRoots: [], includeRunningApps: true)
+        for sysHelper in ["chronod", "sharingd", "windowmanager", "systemuiserver", "openandsavepanelservice", "universalaccessd"] {
+            try runner.expect(
+                !runningOnlyInventory.containmentNames.contains(sysHelper),
+                "S2: System process '\(sysHelper)' must not pollute containmentNames"
+            )
+        }
+
+        let leftovers = [
+            "Caches/com.old.windowmanager-helper",
+            "Caches/com.old.sharingd-sync",
+            "Application Support/MyChronodTool",
+            "Application Support/CustomSystemUIServer",
+        ]
+        for rel in leftovers {
+            try fm.createDirectory(at: userLib.appendingPathComponent(rel), withIntermediateDirectories: true)
+        }
+
+        let sg = SafetyGuard(homeDirectory: sandbox)
+        let index = LibraryIndex.build(userLibraryURL: userLib, systemLibraryURL: sysLib, safetyGuard: sg)
+        let groups = LeftoverScanner(safetyGuard: sg).scan(index: index, inventory: runningOnlyInventory)
+        let foundFiles = Set(groups.flatMap { $0.files.map(\.url.lastPathComponent) })
+
+        for rel in leftovers {
+            let leaf = URL(fileURLWithPath: rel).lastPathComponent
+            try runner.expect(foundFiles.contains(leaf), "S2: Unrelated leftover '\(leaf)' must not be hidden by running process names")
+        }
     }
 }

@@ -56,8 +56,7 @@ public struct StartupScanner: Sendable {
         guard safetyGuard.isContainedDirectory(dirURL) else {
             return []
         }
-        let fm = FileManager.default
-        guard let children = try? fm.contentsOfDirectory(
+        guard let children = ScanDirectory.children(
             at: dirURL,
             includingPropertiesForKeys: [.fileSizeKey],
             options: [.skipsHiddenFiles]
@@ -112,7 +111,6 @@ public struct StartupScanner: Sendable {
             keepAlive = false
         }
 
-        let fm = FileManager.default
         var isOrphaned = false
         if let exe = primaryExecutable, exe.hasPrefix("/") {
             isOrphaned = Self.isExecutableDefinitelyMissing(atPath: exe)
@@ -120,7 +118,7 @@ public struct StartupScanner: Sendable {
 
         let allCandidates = ([program].compactMap { $0 }) + programArgs
         let associated = Self.extractEnclosingApp(from: allCandidates)
-        let associatedExists = associated.map { fm.fileExists(atPath: $0.path) } ?? false
+        let associatedExists = associated.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? Int64(data.count)
         let requiresAdmin = (scope != .userAgent) || safetyGuard.requiresAdmin(for: url)
         let isProtected = safetyGuard.matchesProtectedBundleID(finalLabel)
@@ -153,7 +151,6 @@ public struct StartupScanner: Sendable {
     /// Scans both `Contents/Library/LoginItems/*.app` and `Contents/Library/LaunchAgents/*.plist`
     /// across top-level apps and 1-level subfolders under `appSearchRoots`.
     private func scanAppEmbeddedLoginItems() -> [StartupItem] {
-        let fm = FileManager.default
         var items: [StartupItem] = []
         var seenIDs = Set<String>()
 
@@ -164,7 +161,7 @@ public struct StartupScanner: Sendable {
             // 1. Contents/Library/LoginItems/*.app
             let loginItemsDir = appURL.appendingPathComponent("Contents/Library/LoginItems")
             if safetyGuard.isContainedCanonicalSubpath(relativePath: "Contents/Library/LoginItems", under: appURL),
-               let helpers = try? fm.contentsOfDirectory(at: loginItemsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+               let helpers = ScanDirectory.children(at: loginItemsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
                 for helper in helpers where helper.pathExtension.lowercased() == "app" {
                     guard !safetyGuard.isSymbolicLink(helper) else { continue }
                     let helperBundle = Bundle(url: helper)
@@ -197,7 +194,7 @@ public struct StartupScanner: Sendable {
             // 2. Contents/Library/LaunchAgents/*.plist (modern SMAppService embedded agents)
             let embeddedAgentsDir = appURL.appendingPathComponent("Contents/Library/LaunchAgents")
             if safetyGuard.isContainedCanonicalSubpath(relativePath: "Contents/Library/LaunchAgents", under: appURL),
-               let plists = try? fm.contentsOfDirectory(at: embeddedAgentsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+               let plists = ScanDirectory.children(at: embeddedAgentsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
                 for plistURL in plists where plistURL.pathExtension.lowercased() == "plist" {
                     guard !safetyGuard.isSymbolicLink(plistURL) else { continue }
                     let meta = LibraryIndex.parseLaunchPlistMetadata(at: plistURL)
@@ -231,7 +228,7 @@ public struct StartupScanner: Sendable {
         }
 
         func walkApps(in dir: URL, depth: Int) {
-            guard let children = try? fm.contentsOfDirectory(
+            guard let children = ScanDirectory.children(
                 at: dir,
                 includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]

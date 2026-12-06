@@ -248,6 +248,8 @@ public enum SafeFileReader {
                 result.append("\\t")
             case 0x0A:
                 result.append("\\n")
+            case 0x5C:
+                result.append("\\\\")
             case 0x0D:
                 result.append("\\r")
             default:

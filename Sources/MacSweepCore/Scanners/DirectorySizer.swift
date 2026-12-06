@@ -146,7 +146,7 @@ public actor DirectorySizer {
         let path = url.path
         var st = stat()
         guard lstat(path, &st) == 0 else {
-            return DirectorySizeMeasurement(bytes: 0, fileCount: 0, folderCount: 0, isTruncated: false)
+            return DirectorySizeMeasurement(bytes: 0, isTruncated: true)
         }
 
         if (st.st_flags & UInt32(SF_DATALESS)) != 0 {
@@ -169,13 +169,17 @@ public actor DirectorySizer {
             .fileAllocatedSizeKey,
             .fileSizeKey,
         ]
+        var isTruncated = false
         guard let enumerator = FileManager.default.enumerator(
             at: url,
             includingPropertiesForKeys: Array(keys),
             options: [],
-            errorHandler: { _, _ in true }
+            errorHandler: { _, _ in
+                isTruncated = true
+                return true
+            }
         ) else {
-            return DirectorySizeMeasurement(bytes: 0, fileCount: 0, folderCount: 0, isTruncated: false)
+            return DirectorySizeMeasurement(bytes: 0, isTruncated: true)
         }
 
         struct InodeKey: Hashable {
@@ -188,7 +192,6 @@ public actor DirectorySizer {
         var fileCount = 0
         var folderCount = 0
         var visited = 0
-        var isTruncated = false
         var seenHardlinks = Set<InodeKey>()
         for case let itemURL as URL in enumerator {
             visited += 1
@@ -201,7 +204,10 @@ public actor DirectorySizer {
                 break
             }
             var itemSt = stat()
-            guard lstat(itemURL.path, &itemSt) == 0 else { continue }
+            guard lstat(itemURL.path, &itemSt) == 0 else {
+                isTruncated = true
+                continue
+            }
             let mode = itemSt.st_mode & S_IFMT
             if (itemSt.st_flags & UInt32(SF_DATALESS)) != 0 {
                 if mode == S_IFDIR {
@@ -217,7 +223,6 @@ public actor DirectorySizer {
             }
             if mode == S_IFLNK {
                 fileCount += 1
-                enumerator.skipDescendants()
                 continue
             }
             if mode == S_IFDIR {
@@ -232,12 +237,9 @@ public actor DirectorySizer {
                         continue
                     }
                 }
-                if let values = try? itemURL.resourceValues(forKeys: keys) {
-                    if let allocated = values.totalFileAllocatedSize ?? values.fileAllocatedSize {
-                        total += Int64(allocated)
-                    } else if let size = values.fileSize {
-                        total += Int64(size)
-                    }
+                let values = try? itemURL.resourceValues(forKeys: keys)
+                if let bytes = values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? values?.fileSize {
+                    total += Int64(bytes)
                 } else {
                     total += itemSt.st_blocks > 0 ? Int64(itemSt.st_blocks) * 512 : Int64(itemSt.st_size)
                 }

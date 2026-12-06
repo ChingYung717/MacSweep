@@ -488,12 +488,27 @@ public final class FileManagerStore: ObservableObject {
         inspectAndPreview(url: url)
     }
 
-    func recomputeAnalyzerFilter() {
+    private var wasAnalyzerFilterActive = false
+
+    package func clearAnalyzerSelectionAndFilters() {
+        selectedAnalyzerNodeIDs.removeAll()
+        analyzerSizePreset = .all
+        analyzerAgePreset = .all
+        analyzerSearchText = ""
+        recomputeAnalyzerFilter()
+    }
+
+    package func recomputeAnalyzerFilter() {
         filterTask?.cancel()
         filterGeneration += 1
         let gen = filterGeneration
 
-        guard isAnalyzerFilterActive, let currentNode = currentAnalyzerNode else {
+        let wasFiltered = wasAnalyzerFilterActive
+        wasAnalyzerFilterActive = isAnalyzerFilterActive
+        guard wasAnalyzerFilterActive, let currentNode = currentAnalyzerNode else {
+            if wasFiltered || currentAnalyzerNode == nil {
+                selectedAnalyzerNodeIDs.removeAll()
+            }
             analyzerFilteredItems = []
             isFilteringDeep = false
             return
@@ -502,6 +517,7 @@ public final class FileManagerStore: ObservableObject {
         let filter = activeAnalyzerEntryFilter
         let refDate = isDemoMode ? DemoFixtureCatalog.referenceDate : Date()
         analyzerFilteredItems = DiskSpaceAnalyzer.filterNodes(in: currentNode, filter: filter, referenceDate: refDate)
+        selectedAnalyzerNodeIDs.formIntersection(analyzerFilteredItems.map(\.id))
 
         if isDemoMode {
             isFilteringDeep = false
@@ -528,6 +544,7 @@ public final class FileManagerStore: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self, self.filterGeneration == gen else { return }
                     self.analyzerFilteredItems = deepResults
+                    self.selectedAnalyzerNodeIDs.formIntersection(deepResults.map(\.id))
                     self.isFilteringDeep = false
                 }
             } catch {

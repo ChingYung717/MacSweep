@@ -106,6 +106,97 @@ func runJunkAndResourceChecks(_ runner: CheckRunner) {
         }
     }
 
+    runner.run("JunkCacheScanner protects running product variants without blocking unrelated vendor siblings") {
+        let sandbox = try runner.makeTempSandbox(prefix: "m3-running-owner")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let chromeAndCodex = [
+            "Library/Caches/Google/Chrome/cache.dat",
+            "Library/Caches/Google/Chrome-headless/cache.dat",
+            "Library/Caches/com.google.Chrome.renderer/cache.dat",
+            "Library/Caches/Codex/cache.dat",
+            "Library/Logs/Google/Chrome Helper (Renderer)/current.log",
+            "Library/Logs/Codex/current.log",
+            "Library/Logs/DiagnosticReports/Codex-2026-12-06.ips"
+        ]
+        let otherApps = [
+            "Library/Caches/Google/AndroidStudio2025.3.4/cache.dat",
+            "Library/Logs/Google/AndroidStudio2025.3.4/current.log",
+            "Library/Caches/JetBrains/IntelliJIdea2025.2/cache.dat",
+            "Library/Caches/Dropbox/integration/cache.dat",
+            "Library/Logs/Dropbox/activity.log",
+            "Library/Caches/Google/Dropbox Helper/cache.dat"
+        ]
+        let unrelated = [
+            "Library/Caches/JetBrains/GoLand2025.2/cache.dat",
+            "Library/Caches/Google/Drive/cache.dat",
+            "Library/Caches/Google/ChromeRemoteDesktop/cache.dat",
+            "Library/Logs/com.unrelated.Codex.log"
+        ]
+
+        // The crash report and Dropbox log are themselves entries. The remaining paths are
+        // files inside the top-level candidate directories.
+        func entryPath(_ file: String) -> String {
+            if file.hasSuffix(".ips") || file.hasSuffix("activity.log") || file.hasSuffix("com.unrelated.Codex.log") {
+                return file
+            }
+            return (file as NSString).deletingLastPathComponent
+        }
+
+        for path in chromeAndCodex + otherApps + unrelated {
+            _ = try createExactSizeFile(in: sandbox, relativePath: path, byteCount: 4096)
+        }
+
+        let baseIDs: Set<String> = ["com.google.Chrome", "com.openai.codex"]
+        let moreIDs: Set<String> = ["com.google.android.studio", "com.jetbrains.intellij", "com.getdropbox.dropbox"]
+        for includeOtherApps in [false, true] {
+            let environment = JunkScannerEnvironment(
+                homeDirectory: sandbox,
+                runningBundleIDs: includeOtherApps ? baseIDs.union(moreIDs) : baseIDs,
+                runningAppNames: includeOtherApps ? ["Google Chrome", "ChatGPT", "Android Studio", "IntelliJ IDEA"] : ["Google Chrome", "ChatGPT"],
+                includeSystemLogs: false
+            )
+            let scanner = JunkCacheScanner(safetyGuard: SafetyGuard(homeDirectory: sandbox, selfBundlePath: nil),
+                                           environment: environment)
+            let entries = try runAsync { try await scanner.scan() }.flatMap(\.entries)
+            let blocked = entries.filter(\.isRunningAppBlocked)
+            let expected = chromeAndCodex + (includeOtherApps ? otherApps : [])
+            let available = unrelated + (includeOtherApps ? [] : otherApps)
+            let expectedPaths = Set(expected.map { sandbox.appendingPathComponent(entryPath($0)).path })
+            try runner.expectEqual(Set(blocked.map { $0.url.path }), expectedPaths)
+            try runner.expect(blocked.allSatisfy { !$0.isSelected && !$0.isRecommendedSafe })
+
+            for file in expected + available {
+                let url = sandbox.appendingPathComponent(entryPath(file))
+                let liveOwner = JunkCacheScanner.runningAppUsingCacheOrLog(in: [url], environment: environment)
+                try runner.expectEqual(liveOwner != nil, expectedPaths.contains(url.path), "Cleanup guard must agree with scan for \(entryPath(file))")
+                try runner.expect(entries.contains { $0.url.path == url.path }, "Expected a scanner entry for \(entryPath(file))")
+            }
+        }
+    }
+
+    runner.run("JunkCacheScanner preserves measured size order for incomplete entries") {
+        guard geteuid() != 0 else { return }
+        let sandbox = try runner.makeTempSandbox(prefix: "m3-partial-order")
+        let small = sandbox.appendingPathComponent("Library/Caches/com.example.Small")
+        let unreadable = small.appendingPathComponent("unreadable")
+        let fm = FileManager.default
+        defer {
+            _ = chmod(unreadable.path, 0o700)
+            try? fm.removeItem(at: sandbox)
+        }
+        _ = try createExactSizeFile(in: sandbox, relativePath: "Library/Caches/com.example.Small/part.dat", byteCount: 4096)
+        _ = try createExactSizeFile(in: sandbox, relativePath: "Library/Caches/com.example.Large/full.dat", byteCount: 65_536)
+        try fm.createDirectory(at: unreadable, withIntermediateDirectories: false)
+        try runner.expectEqual(chmod(unreadable.path, 0o000), 0)
+
+        let scanner = JunkCacheScanner(safetyGuard: SafetyGuard(homeDirectory: sandbox, selfBundlePath: nil),
+                                       homeDirectory: sandbox, includeSystemLogs: false, runningBundleIDs: [])
+        let entries = try runAsync { try await scanner.scan() }.first { $0.category == .userCaches }?.entries ?? []
+        try runner.expectEqual(entries.map(\.name), ["com.example.Large", "com.example.Small"])
+        try runner.expectEqual(entries.map(\.sizeIsPartial), [false, true])
+    }
+
     runner.run("JunkCacheScanner excludes Apple, com.apple.*, Apple group containers, local.macsweep, and user-protected caches") {
         let sandbox = try runner.makeTempSandbox(prefix: "m3-junk-apple")
         defer { try? FileManager.default.removeItem(at: sandbox) }

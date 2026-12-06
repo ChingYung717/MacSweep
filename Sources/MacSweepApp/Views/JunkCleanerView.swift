@@ -91,7 +91,7 @@ struct JunkCleanerView: View {
             // Summary Pill Card
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(ByteFormatter.format(store.totalVisibleJunkDiscoveredBytes))
+                    Text((store.totalVisibleJunkSizeIsPartial ? "≥ " : "") + ByteFormatter.format(store.totalVisibleJunkDiscoveredBytes))
                         .font(.system(size: 18, weight: .bold, design: .rounded))
                         .foregroundStyle(palette.primaryText)
                         .monospacedDigit()
@@ -118,7 +118,8 @@ struct JunkCleanerView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else {
-                    Text(l10n.selectedSummary(count: store.selectedJunkCount, bytes: Int64(store.selectedJunkBytes)))
+                    Text(l10n.selectedSummary(count: store.selectedJunkCount, bytes: Int64(store.selectedJunkBytes),
+                                              sizeIsPartial: store.selectedJunkSizeIsPartial))
                         .font(.system(size: 11))
                         .foregroundStyle(palette.secondaryText)
                 }
@@ -302,14 +303,14 @@ struct JunkCleanerView: View {
             Spacer(minLength: 4)
 
             VStack(alignment: .trailing, spacing: 2) {
-                Text(ByteFormatter.format(visibleBytes))
+                Text((visibleEntries.contains { !$0.isProtected && $0.sizeIsPartial } ? "≥ " : "") + ByteFormatter.format(visibleBytes))
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(palette.primaryText)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                if cat.selectedBytes > 0 {
-                    Text(ByteFormatter.format(cat.selectedBytes))
+                if hasSelected {
+                    Text((cat.selectedSizeIsPartial ? "≥ " : "") + ByteFormatter.format(cat.selectedBytes))
                         .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(palette.accent)
                         .monospacedDigit()
@@ -443,7 +444,8 @@ struct JunkCleanerView: View {
                 // Bottom Sticky Action Bar
                 let cleanJunkDisabled = store.selectedJunkCount == 0 || state.isPerformingRemoval
                 HStack(spacing: 10) {
-                    Text(l10n.selectedSummary(count: store.selectedJunkCount, bytes: Int64(store.selectedJunkBytes)))
+                    Text(l10n.selectedSummary(count: store.selectedJunkCount, bytes: Int64(store.selectedJunkBytes),
+                                              sizeIsPartial: store.selectedJunkSizeIsPartial))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()
@@ -650,7 +652,7 @@ struct JunkCleanerView: View {
                 .help(l10n.revealInFinder)
             }
 
-            Text(ByteFormatter.format(entry.bytes))
+            Text((entry.sizeIsPartial ? "≥ " : "") + ByteFormatter.format(entry.bytes))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.primaryText)
                 .monospacedDigit()

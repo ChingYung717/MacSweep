@@ -47,7 +47,7 @@ MacSweep/
 │                                       # AppIconView / AnalyzerCapacityComponents / FileInspectorView /
 │                                       # QuickLookPreviewController
 ├── Tests/
-│   ├── MacSweepChecks/                 # 148 项沙盒与回归校验套件（含 --live-audit 只读巡检）
+│   ├── MacSweepChecks/                 # 156 项沙盒与回归校验套件（含 --live-audit 只读巡检）
 │   └── MacSweepE2E/                    # 独立黑盒端到端测试套件（154 项严格 E2E 校验）
 ├── scripts/
 │   ├── generate_icon.swift             # 图标生成器
@@ -182,7 +182,7 @@ mv MacSweep.app /Applications/
 仅需 macOS Command Line Tools（Swift 6.0+），无需 Homebrew 或完整 `Xcode.app`：
 
 ```bash
-# 编译并运行 148 项沙盒与回归校验
+# 编译并运行 156 项沙盒与回归校验
 swift run MacSweepChecks
 
 # 执行只读本机巡检（不修改任何文件）
@@ -220,7 +220,7 @@ swift run MacSweepApp --demo-mode --export-screenshots docs/screenshots
   - `Esc` / `↩`：取消 / 确认清理弹窗（永久删除 `.permanent` 模式下禁用 `↩` 回车默认确认以防误触）
 - **配置文件位置**：`~/Library/Application Support/MacSweep/`
   - `preferences.json`：保存视觉主题、界面语言、默认删除方式、扫描范围、保护路径、保护应用 Bundle ID 与永久忽略残留名单；
-  - `history.json`：保留最近 100 条清理记录及每次移除的精确路径。
+  - `history.json`：最多保留 100 条清理记录，总计不超过 4 MiB。每条记录最多列出 256 个移除路径。
 
 ---
 

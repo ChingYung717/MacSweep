@@ -19,22 +19,46 @@ public struct MainSplitView: View {
             HStack(spacing: 0) {
                 SidebarRail(state: state, cleanupStore: state.cleanupCenterStore, palette: palette)
 
-                Group {
-                    switch state.activeTab {
-                    case .applications:
-                        ApplicationsView(state: state, palette: palette)
-                    case .startup:
-                        StartupProgramsView(state: state, palette: palette)
-                    case .extensions:
-                        ExtensionsView(state: state, palette: palette)
-                    case .leftovers:
-                        LeftoversView(state: state, palette: palette)
-                    case .fileManager:
-                        FileManagerView(state: state, store: state.fileManagerStore, qlBridge: qlBridge, palette: palette)
-                    case .junkCleaner:
-                        JunkCleanerView(state: state, store: state.cleanupCenterStore, qlBridge: qlBridge, palette: palette)
-                    case .resourceRelease:
-                        ResourceReleaseView(state: state, store: state.cleanupCenterStore, qlBridge: qlBridge, palette: palette)
+                VStack(spacing: 0) {
+                    if state.preferencesUnavailable {
+                        Label(state.l10n.preferencesLoadFailedWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(palette.cardBackground)
+                    }
+                    if state.isPerformingRemoval {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text(state.isCancellingRemoval
+                                 ? state.l10n.t("正在等待当前操作结束…", "Waiting for the current operation to finish…")
+                                 : state.l10n.t("正在清理…", "Cleaning…"))
+                            Spacer()
+                            Button(state.l10n.cancel) { state.cancelRemoval() }
+                                .disabled(state.isCancellingRemoval)
+                        }
+                        .font(.system(size: 12))
+                        .padding(12)
+                        .background(palette.cardBackground)
+                    }
+                    Group {
+                        switch state.activeTab {
+                        case .applications:
+                            ApplicationsView(state: state, palette: palette)
+                        case .startup:
+                            StartupProgramsView(state: state, palette: palette)
+                        case .extensions:
+                            ExtensionsView(state: state, palette: palette)
+                        case .leftovers:
+                            LeftoversView(state: state, palette: palette)
+                        case .fileManager:
+                            FileManagerView(state: state, store: state.fileManagerStore, qlBridge: qlBridge, palette: palette)
+                        case .junkCleaner:
+                            JunkCleanerView(state: state, store: state.cleanupCenterStore, qlBridge: qlBridge, palette: palette)
+                        case .resourceRelease:
+                            ResourceReleaseView(state: state, store: state.cleanupCenterStore, qlBridge: qlBridge, palette: palette)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -124,9 +148,7 @@ public struct MainSplitView: View {
                     state.pendingConfirmation = nil
                 },
                 onConfirm: { mode in
-                    Task {
-                        await state.executePendingConfirmation(mode: mode)
-                    }
+                    state.startPendingRemoval(mode: mode)
                 }
             )
         }

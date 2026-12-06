@@ -124,27 +124,6 @@ public struct FileOperationsEngine: Sendable {
                 throw FileOperationError.permissionDenied(path: destination.path, detail: String(cString: strerror(err)))
             case EINVAL:
                 throw FileOperationError.cannotMoveDirectoryIntoItself(source: srcStd.path, destination: destination.path)
-            case ENOTSUP:
-                var probe = stat()
-                if fstatat(dstParentFD, sourceName, &probe, AT_SYMLINK_NOFOLLOW) == 0 {
-                    throw FileOperationError.destinationAlreadyExists(path: destination.path)
-                }
-                if renameat(srcParentFD, sourceName, dstParentFD, sourceName) == 0 {
-                    return destination
-                }
-                let fallbackErr = errno
-                if fallbackErr == EXDEV {
-                    try Self.moveAcrossVolumesConfined(
-                        srcParentFD: srcParentFD,
-                        srcName: sourceName,
-                        dstParentFD: dstParentFD,
-                        dstName: sourceName,
-                        srcDisplayPath: srcStd.path,
-                        dstDisplayPath: destination.path
-                    )
-                    return destination
-                }
-                throw Self.mapPOSIXError(fallbackErr, path: destination.path)
             case EXDEV:
                 try Self.moveAcrossVolumesConfined(
                     srcParentFD: srcParentFD,
@@ -152,7 +131,8 @@ public struct FileOperationsEngine: Sendable {
                     dstParentFD: dstParentFD,
                     dstName: sourceName,
                     srcDisplayPath: srcStd.path,
-                    dstDisplayPath: destination.path
+                    dstDisplayPath: destination.path,
+                    expectedSourceStat: srcStat
                 )
                 return destination
             default:
@@ -256,15 +236,7 @@ public struct FileOperationsEngine: Sendable {
             }
 
             let err = errno
-            if err == ENOTSUP {
-                if renameat(parentFD, oldName, parentFD, newName) == 0 {
-                    return destination
-                }
-                throw Self.mapPOSIXError(errno, path: destination.path)
-            }
-            if err == EEXIST {
-                throw FileOperationError.destinationAlreadyExists(path: destination.path)
-            }
+            // A fallback to renameat can overwrite a concurrent destination even after a second probe.
             throw Self.mapPOSIXError(err, path: destination.path)
         }.value
     }
@@ -566,6 +538,22 @@ public struct FileOperationsEngine: Sendable {
         }
     }
 
+    private struct EntryIdentity {
+        let device: dev_t
+        let inode: ino_t
+        let type: mode_t
+
+        init(_ entry: stat) {
+            device = entry.st_dev
+            inode = entry.st_ino
+            type = entry.st_mode & S_IFMT
+        }
+
+        func matches(_ entry: stat) -> Bool {
+            entry.st_dev == device && entry.st_ino == inode && (entry.st_mode & S_IFMT) == type
+        }
+    }
+
     private struct DeferredDirectoryMetadata {
         let relativePath: String
         let mode: mode_t
@@ -584,21 +572,46 @@ public struct FileOperationsEngine: Sendable {
         dstParentFD: Int32,
         dstName: String,
         srcDisplayPath: String,
-        dstDisplayPath: String
+        dstDisplayPath: String,
+        expectedSourceStat: stat? = nil
     ) throws {
         let stageName = ".macsweep-move.\(UUID().uuidString)"
         var deferredDirs: [DeferredDirectoryMetadata] = []
         var rootDeferredDir: DeferredDirectoryMetadata?
         var stagedRootDev: dev_t = 0
         var stagedRootIno: ino_t = 0
+        var expectedSource = stat()
+        guard fstatat(srcParentFD, srcName, &expectedSource, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw mapPOSIXError(errno, path: srcDisplayPath)
+        }
+
+        let sourceIdentity = EntryIdentity(expectedSourceStat ?? expectedSource)
+        guard sourceIdentity.matches(expectedSource) else {
+            throw FileOperationError.crossVolumeMoveFailed(
+                source: srcDisplayPath, destination: dstDisplayPath, detail: "Source changed before cross-volume copy"
+            )
+        }
+        var copiedEntries = ["": sourceIdentity]
+
+        func verifySourceEntry() throws {
+            var current = stat()
+            guard fstatat(srcParentFD, srcName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  sourceIdentity.matches(current) else {
+                throw FileOperationError.crossVolumeMoveFailed(
+                    source: srcDisplayPath, destination: dstDisplayPath, detail: "Source changed during cross-volume move"
+                )
+            }
+            try ensureNotSIPOrUserLocked(stat: current, path: srcDisplayPath)
+        }
+
         do {
             try copyEntryConfined(
                 srcParentFD: srcParentFD,
                 srcName: srcName,
                 dstParentFD: dstParentFD,
                 dstName: stageName,
-                depth: 0,
-                relativePath: "",
+                expectedStat: expectedSource,
+                copiedEntries: &copiedEntries,
                 deferredDirs: &deferredDirs,
                 srcDisplayPath: srcDisplayPath,
                 dstDisplayPath: dstDisplayPath
@@ -633,29 +646,17 @@ public struct FileOperationsEngine: Sendable {
                 stagedRootIno = stagedSt.st_ino
             }
 
+            try verifySourceEntry()
             if renameatx_np(dstParentFD, stageName, dstParentFD, dstName, UInt32(RENAME_EXCL)) != 0 {
                 let err = errno
-                if err == ENOTSUP {
-                    var probe = stat()
-                    if fstatat(dstParentFD, dstName, &probe, AT_SYMLINK_NOFOLLOW) == 0 {
-                        throw FileOperationError.destinationAlreadyExists(path: dstDisplayPath)
-                    }
-                    if renameat(dstParentFD, stageName, dstParentFD, dstName) != 0 {
-                        throw FileOperationError.crossVolumeMoveFailed(
-                            source: srcDisplayPath,
-                            destination: dstDisplayPath,
-                            detail: "rename staging: \(String(cString: strerror(errno)))"
-                        )
-                    }
-                } else if err == EEXIST {
-                    throw FileOperationError.destinationAlreadyExists(path: dstDisplayPath)
-                } else {
-                    throw FileOperationError.crossVolumeMoveFailed(
-                        source: srcDisplayPath,
-                        destination: dstDisplayPath,
-                        detail: "rename staging: \(String(cString: strerror(err)))"
-                    )
+                if err == EEXIST || err == ENOTSUP {
+                    throw mapPOSIXError(err, path: dstDisplayPath)
                 }
+                throw FileOperationError.crossVolumeMoveFailed(
+                    source: srcDisplayPath,
+                    destination: dstDisplayPath,
+                    detail: "rename staging: \(String(cString: strerror(err)))"
+                )
             }
         } catch {
             try? removeEntryTreeConfined(parentFD: dstParentFD, name: stageName)
@@ -687,7 +688,8 @@ public struct FileOperationsEngine: Sendable {
         }
 
         do {
-            try removeEntryTreeConfined(parentFD: srcParentFD, name: srcName)
+            try verifySourceEntry()
+            try removeEntryTreeConfined(parentFD: srcParentFD, name: srcName, expectedEntries: copiedEntries)
         } catch {
             throw FileOperationError.crossVolumeMoveFailed(
                 source: srcDisplayPath,
@@ -702,49 +704,20 @@ public struct FileOperationsEngine: Sendable {
         srcName: String,
         dstParentFD: Int32,
         dstName: String,
-        depth: Int,
-        relativePath: String,
+        expectedStat st: stat,
+        copiedEntries: inout [String: EntryIdentity],
         deferredDirs: inout [DeferredDirectoryMetadata],
         srcDisplayPath: String,
         dstDisplayPath: String
     ) throws {
-        guard depth <= maxCrossVolumeDepth else {
-            throw FileOperationError.crossVolumeMoveFailed(
-                source: srcDisplayPath,
-                destination: dstDisplayPath,
-                detail: "Maximum directory depth exceeded"
-            )
-        }
-
-        var st = stat()
-        guard fstatat(srcParentFD, srcName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw FileOperationError.crossVolumeMoveFailed(
-                source: srcDisplayPath,
-                destination: dstDisplayPath,
-                detail: String(cString: strerror(errno))
-            )
-        }
         try ensureNotSIPOrUserLocked(stat: st, path: srcDisplayPath)
 
         switch st.st_mode & S_IFMT {
         case S_IFLNK:
-            var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            let len = readlinkat(srcParentFD, srcName, &buf, buf.count - 1)
-            guard len >= 0 else {
-                throw FileOperationError.crossVolumeMoveFailed(
-                    source: srcDisplayPath,
-                    destination: dstDisplayPath,
-                    detail: String(cString: strerror(errno))
-                )
-            }
-            buf[len] = 0
-            guard symlinkat(&buf, dstParentFD, dstName) == 0 else {
-                throw FileOperationError.crossVolumeMoveFailed(
-                    source: srcDisplayPath,
-                    destination: dstDisplayPath,
-                    detail: String(cString: strerror(errno))
-                )
-            }
+            try copySymlinkConfined(
+                srcParentFD: srcParentFD, srcName: srcName, dstParentFD: dstParentFD, dstName: dstName,
+                expectedIdentity: EntryIdentity(st), srcDisplayPath: srcDisplayPath, dstDisplayPath: dstDisplayPath
+            )
 
         case S_IFREG:
             try copyRegularFileConfined(
@@ -763,8 +736,8 @@ public struct FileOperationsEngine: Sendable {
                 rootSrcName: srcName,
                 rootDstParentFD: dstParentFD,
                 rootDstName: dstName,
-                initialDepth: depth,
-                initialRelativePath: relativePath,
+                expectedRootStat: st,
+                copiedEntries: &copiedEntries,
                 deferredDirs: &deferredDirs,
                 srcRootDisplayPath: srcDisplayPath,
                 dstRootDisplayPath: dstDisplayPath
@@ -776,6 +749,40 @@ public struct FileOperationsEngine: Sendable {
                 destination: dstDisplayPath,
                 detail: "Unsupported special file type for cross-volume move"
             )
+        }
+    }
+
+    private static func checkedSourceStat(
+        fd: Int32, expected: EntryIdentity, source: String, destination: String
+    ) throws -> stat {
+        var current = stat()
+        guard fstat(fd, &current) == 0, expected.matches(current) else {
+            throw FileOperationError.crossVolumeMoveFailed(
+                source: source, destination: destination, detail: "Source changed during cross-volume copy"
+            )
+        }
+        try ensureNotSIPOrUserLocked(stat: current, path: source)
+        return current
+    }
+
+    private static func copySymlinkConfined(
+        srcParentFD: Int32, srcName: String, dstParentFD: Int32, dstName: String,
+        expectedIdentity: EntryIdentity, srcDisplayPath: String, dstDisplayPath: String
+    ) throws {
+        // Darwin's O_SYMLINK opens the link itself. O_NOFOLLOW would reject that same link.
+        let sourceFD = openat(srcParentFD, srcName, O_SYMLINK | O_NONBLOCK)
+        guard sourceFD >= 0 else {
+            throw mapPOSIXError(errno, path: srcDisplayPath)
+        }
+        defer { close(sourceFD) }
+        _ = try checkedSourceStat(fd: sourceFD, expected: expectedIdentity, source: srcDisplayPath, destination: dstDisplayPath)
+
+        var payload = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+        let count = freadlink(sourceFD, &payload, payload.count - 1)
+        guard count >= 0 else { throw mapPOSIXError(errno, path: srcDisplayPath) }
+        payload[count] = 0
+        guard symlinkat(&payload, dstParentFD, dstName) == 0 else {
+            throw mapPOSIXError(errno, path: dstDisplayPath)
         }
     }
 
@@ -798,15 +805,9 @@ public struct FileOperationsEngine: Sendable {
         }
         defer { close(inFD) }
 
-        var inStat = stat()
-        guard fstat(inFD, &inStat) == 0, (inStat.st_mode & S_IFMT) == S_IFREG else {
-            throw FileOperationError.crossVolumeMoveFailed(
-                source: srcDisplayPath,
-                destination: dstDisplayPath,
-                detail: "Source changed during cross-volume copy"
-            )
-        }
-
+        let inStat = try checkedSourceStat(
+            fd: inFD, expected: EntryIdentity(st), source: srcDisplayPath, destination: dstDisplayPath
+        )
         let fileMode = mode_t(inStat.st_mode & 0o7777)
         let outFD = openat(
             dstParentFD,
@@ -891,7 +892,6 @@ public struct FileOperationsEngine: Sendable {
             )
         }
         _ = fsync(outFD)
-        _ = st
     }
 
     private static func copyDirectoryTreeIteratively(
@@ -899,20 +899,13 @@ public struct FileOperationsEngine: Sendable {
         rootSrcName: String,
         rootDstParentFD: Int32,
         rootDstName: String,
-        initialDepth: Int,
-        initialRelativePath: String,
+        expectedRootStat: stat,
+        copiedEntries: inout [String: EntryIdentity],
         deferredDirs: inout [DeferredDirectoryMetadata],
         srcRootDisplayPath: String,
         dstRootDisplayPath: String
     ) throws {
-        var rootSt = stat()
-        guard fstatat(rootSrcParentFD, rootSrcName, &rootSt, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw FileOperationError.crossVolumeMoveFailed(
-                source: srcRootDisplayPath,
-                destination: dstRootDisplayPath,
-                detail: String(cString: strerror(errno))
-            )
-        }
+        let rootSt = expectedRootStat
         let rootMode = mode_t(rootSt.st_mode & 0o7777)
         guard mkdirat(rootDstParentFD, rootDstName, rootMode | 0o700) == 0 else {
             throw FileOperationError.crossVolumeMoveFailed(
@@ -931,6 +924,9 @@ public struct FileOperationsEngine: Sendable {
             )
         }
         defer { close(srcRootFD) }
+        _ = try checkedSourceStat(
+            fd: srcRootFD, expected: EntryIdentity(rootSt), source: srcRootDisplayPath, destination: dstRootDisplayPath
+        )
 
         let dstRootFD = openat(rootDstParentFD, rootDstName, O_SEARCH | O_DIRECTORY | O_NOFOLLOW)
         guard dstRootFD >= 0 else {
@@ -944,7 +940,7 @@ public struct FileOperationsEngine: Sendable {
 
         _ = fcopyfile(srcRootFD, dstRootFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL))
         deferredDirs.append(DeferredDirectoryMetadata(
-            relativePath: initialRelativePath,
+            relativePath: "",
             mode: rootMode,
             atime: rootSt.st_atimespec,
             mtime: rootSt.st_mtimespec
@@ -955,7 +951,7 @@ public struct FileOperationsEngine: Sendable {
             let depth: Int
         }
 
-        var stack: [WorkItem] = [WorkItem(relativeComponents: [], depth: initialDepth)]
+        var stack: [WorkItem] = [WorkItem(relativeComponents: [], depth: 0)]
 
         while let item = stack.popLast() {
             let relDisplaySuffix = item.relativeComponents.isEmpty ? "" : "/" + item.relativeComponents.joined(separator: "/")
@@ -966,6 +962,7 @@ public struct FileOperationsEngine: Sendable {
                 baseFD: srcRootFD,
                 components: item.relativeComponents,
                 flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
+                expectedEntries: copiedEntries,
                 srcDisplayPath: curSrcDisplay,
                 dstDisplayPath: curDstDisplay
             )
@@ -1040,25 +1037,17 @@ public struct FileOperationsEngine: Sendable {
                 }
                 try ensureNotSIPOrUserLocked(stat: childSt, path: childSrcDisplay)
 
+                let nextComponents = item.relativeComponents + [name]
+                let childRelPath = nextComponents.joined(separator: "/")
+                let childIdentity = EntryIdentity(childSt)
+                copiedEntries[childRelPath] = childIdentity
+
                 switch childSt.st_mode & S_IFMT {
                 case S_IFLNK:
-                    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-                    let len = readlinkat(curSrcFD, name, &buf, buf.count - 1)
-                    guard len >= 0 else {
-                        throw FileOperationError.crossVolumeMoveFailed(
-                            source: childSrcDisplay,
-                            destination: childDstDisplay,
-                            detail: String(cString: strerror(errno))
-                        )
-                    }
-                    buf[len] = 0
-                    guard symlinkat(&buf, curDstFD, name) == 0 else {
-                        throw FileOperationError.crossVolumeMoveFailed(
-                            source: childSrcDisplay,
-                            destination: childDstDisplay,
-                            detail: String(cString: strerror(errno))
-                        )
-                    }
+                    try copySymlinkConfined(
+                        srcParentFD: curSrcFD, srcName: name, dstParentFD: curDstFD, dstName: name,
+                        expectedIdentity: childIdentity, srcDisplayPath: childSrcDisplay, dstDisplayPath: childDstDisplay
+                    )
 
                 case S_IFREG:
                     try copyRegularFileConfined(
@@ -1072,32 +1061,26 @@ public struct FileOperationsEngine: Sendable {
                     )
 
                 case S_IFDIR:
-                    let origMode = mode_t(childSt.st_mode & 0o7777)
-                    guard mkdirat(curDstFD, name, origMode | 0o700) == 0 else {
-                        throw FileOperationError.crossVolumeMoveFailed(
-                            source: childSrcDisplay,
-                            destination: childDstDisplay,
-                            detail: String(cString: strerror(errno))
-                        )
-                    }
                     let childSrcSubFD = openat(curSrcFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                    if childSrcSubFD >= 0 {
-                        let childDstSubFD = openat(curDstFD, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW)
-                        if childDstSubFD >= 0 {
-                            _ = fcopyfile(childSrcSubFD, childDstSubFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL))
-                            close(childDstSubFD)
-                        }
-                        close(childSrcSubFD)
+                    guard childSrcSubFD >= 0 else { throw mapPOSIXError(errno, path: childSrcDisplay) }
+                    defer { close(childSrcSubFD) }
+                    let verifiedChild = try checkedSourceStat(
+                        fd: childSrcSubFD, expected: childIdentity, source: childSrcDisplay, destination: childDstDisplay
+                    )
+                    let origMode = mode_t(verifiedChild.st_mode & 0o7777)
+                    guard mkdirat(curDstFD, name, origMode | 0o700) == 0 else {
+                        throw mapPOSIXError(errno, path: childDstDisplay)
                     }
-                    let nextComponents = item.relativeComponents + [name]
-                    let childRelPath = initialRelativePath.isEmpty
-                        ? nextComponents.joined(separator: "/")
-                        : "\(initialRelativePath)/\(nextComponents.joined(separator: "/"))"
+                    let childDstSubFD = openat(curDstFD, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW)
+                    if childDstSubFD >= 0 {
+                        _ = fcopyfile(childSrcSubFD, childDstSubFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL))
+                        close(childDstSubFD)
+                    }
                     deferredDirs.append(DeferredDirectoryMetadata(
                         relativePath: childRelPath,
                         mode: origMode,
-                        atime: childSt.st_atimespec,
-                        mtime: childSt.st_mtimespec
+                        atime: verifiedChild.st_atimespec,
+                        mtime: verifiedChild.st_mtimespec
                     ))
                     stack.append(WorkItem(relativeComponents: nextComponents, depth: childDepth))
 
@@ -1116,6 +1099,7 @@ public struct FileOperationsEngine: Sendable {
         baseFD: Int32,
         components: [String],
         flags: Int32,
+        expectedEntries: [String: EntryIdentity]? = nil,
         srcDisplayPath: String,
         dstDisplayPath: String
     ) throws -> Int32 {
@@ -1145,6 +1129,18 @@ public struct FileOperationsEngine: Sendable {
                     destination: dstDisplayPath,
                     detail: String(cString: strerror(errno))
                 )
+            }
+            if let expectedEntries {
+                do {
+                    let path = components.prefix(idx + 1).joined(separator: "/")
+                    guard let identity = expectedEntries[path] else {
+                        throw mapPOSIXError(ESTALE, path: srcDisplayPath)
+                    }
+                    _ = try checkedSourceStat(fd: nextFD, expected: identity, source: srcDisplayPath, destination: dstDisplayPath)
+                } catch {
+                    close(nextFD)
+                    throw error
+                }
             }
             currentFD = nextFD
             ownsCurrent = true
@@ -1208,12 +1204,19 @@ public struct FileOperationsEngine: Sendable {
         }
     }
 
-    private static func removeEntryTreeConfined(parentFD: Int32, name: String) throws {
+    private static func removeEntryTreeConfined(
+        parentFD: Int32, name: String, expectedEntries: [String: EntryIdentity]? = nil, relativePath: String = ""
+    ) throws {
         var st = stat()
         guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
             let err = errno
             if err == ENOENT { return }
             throw mapPOSIXError(err, path: name)
+        }
+        let expected = expectedEntries?[relativePath]
+        if expectedEntries != nil {
+            guard let expected, expected.matches(st) else { throw mapPOSIXError(ESTALE, path: name) }
+            try ensureNotSIPOrUserLocked(stat: st, path: name)
         }
         if (st.st_mode & S_IFMT) == S_IFDIR {
             let origMode = mode_t(st.st_mode & 0o7777)
@@ -1221,7 +1224,7 @@ public struct FileOperationsEngine: Sendable {
             var didChmod = false
 
             var dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-            if dirFD < 0 && errno == EACCES && needsChmod {
+            if dirFD < 0 && errno == EACCES && needsChmod && expectedEntries == nil {
                 if fchmodat(parentFD, name, origMode | 0o700, AT_SYMLINK_NOFOLLOW) == 0 {
                     didChmod = true
                     dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -1230,11 +1233,14 @@ public struct FileOperationsEngine: Sendable {
             guard dirFD >= 0 else {
                 throw mapPOSIXError(errno, path: name)
             }
-            var dirClosed = false
-            defer {
-                if !dirClosed {
-                    close(dirFD)
+            defer { close(dirFD) }
+
+            if let expected {
+                var opened = stat()
+                guard fstat(dirFD, &opened) == 0, expected.matches(opened) else {
+                    throw mapPOSIXError(ESTALE, path: name)
                 }
+                try ensureNotSIPOrUserLocked(stat: opened, path: name)
             }
 
             if needsChmod && !didChmod {
@@ -1269,22 +1275,26 @@ public struct FileOperationsEngine: Sendable {
 
             do {
                 for child in children {
-                    try removeEntryTreeConfined(parentFD: dirFD, name: child)
+                    let childPath = relativePath.isEmpty ? child : relativePath + "/" + child
+                    try removeEntryTreeConfined(parentFD: dirFD, name: child, expectedEntries: expectedEntries, relativePath: childPath)
                 }
             } catch {
                 if didChmod { _ = fchmod(dirFD, origMode) }
                 throw error
             }
 
-            close(dirFD)
-            dirClosed = true
+            if let expected {
+                var current = stat()
+                guard fstatat(parentFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0, expected.matches(current) else {
+                    if didChmod { _ = fchmod(dirFD, origMode) }
+                    throw mapPOSIXError(ESTALE, path: name)
+                }
+            }
 
             if unlinkat(parentFD, name, AT_REMOVEDIR) != 0 {
                 let err = errno
                 if err != ENOENT {
-                    if didChmod {
-                        _ = fchmodat(parentFD, name, origMode, AT_SYMLINK_NOFOLLOW)
-                    }
+                    if didChmod { _ = fchmod(dirFD, origMode) }
                     throw mapPOSIXError(err, path: name)
                 }
             }

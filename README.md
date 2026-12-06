@@ -46,7 +46,7 @@
 
 4. **残留文件（孤立数据智能排查）**
    - 构建全机已安装应用指纹库（`InstalledAppInventory`，包含本地化 `InfoPlist.strings` 名称与 UUID 后缀匹配），并自动排除 macOS 内置 `launchd` 系统服务（如 `accountsd`）、Apple 系统组件、常见开发工具/CLI 目录（Homebrew、Xcode、Docker、Cargo、Node、Python 等）及共享厂商父目录。
-   - 按 **高置信度（默认勾选）** 与 **建议核对（默认不勾选，含系统级目录与共享厂商 SDK）** 分级展示，支持单组永久忽略。
+   - 按 **高置信度** 与 **建议核对** 分级展示，支持单组永久忽略。只有确认可执行文件缺失的部分用户启动项会默认勾选，应用数据须手动核对。
 
 5. **文件管理（空间分析 + 通用文件浏览）**
    - **空间分析（`DiskSpaceAnalyzer`）**：展示卷容量条、目录占比条与面包屑下钻，支持大体积（`≥ 50 MB` / `100 MB` / `500 MB` / `1 GB`）与陈旧时间筛选；遍历严格跳过符号链接、遵循 `st_dev` 单卷边界、基于 `(st_dev, st_ino)` 对硬链接去重并跳过 `SF_DATALESS` 云端占位文件。
@@ -62,7 +62,7 @@
 
 8. **安全架构、保护名单与原生体验**
    - **废纸篓优先与 `SafetyGuard`**：默认移至废纸篓并保留 macOS「放回原处」；支持在「设置 → 保护名单」直接管理 `protectedPaths`（路径屏蔽名单）、`protectedBundleIDs` 与忽略残留项；所有删除与文件变更均经过三重路径解析与 TOCTOU 父目录锁校验。
-   - **原生视觉与双语**：内置「深海蓝暗色（默认）」与「跟随系统浅/深色」主题、简体中文 / English 即时切换、清理历史记录（最多保留 100 条并支持展开精确路径）。
+   - **原生视觉与双语**：内置「深海蓝暗色（默认）」与「跟随系统浅/深色」主题、简体中文 / English 即时切换、清理历史记录（最多保留 100 条、总计 4 MiB，每条最多列出 256 个路径）。
 
 ### 界面预览（Visual Showcase）
 
@@ -158,7 +158,7 @@
 │  ├── Models/              AppItem / DiskTreeNode / FileBrowserItem / ...   │
 │  └── Demo/                DemoFixtureCatalog (/Users/alex 脱敏夹具)        │
 ├────────────────────────────────────────────────────────────────────────────┤
-│  Tests/MacSweepChecks     148 项沙盒与回归校验套件 + 只读本机 --live-audit  │
+│  Tests/MacSweepChecks     156 项沙盒与回归校验套件 + 只读本机 --live-audit  │
 │  Tests/MacSweepE2E        独立端到端验证套件 (154 项严格 E2E 校验)         │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  macOS System Frameworks  SwiftUI / AppKit / Foundation / Darwin /         │
@@ -210,7 +210,7 @@ mv MacSweep.app /Applications/
 #### 3. 方式二：从源码构建、测试、演示预览与打包
 
 ```bash
-# 运行核心引擎沙盒与回归校验（148 项）
+# 运行核心引擎沙盒与回归校验（156 项）
 swift run MacSweepChecks
 
 # 执行只读本机扫描巡检（不修改任何文件）
@@ -269,7 +269,7 @@ open dist/MacSweep.app
 
 4. **Leftover Files (Orphaned Data Scanner)**
    - Builds an installed-application fingerprint inventory while automatically protecting macOS-bundled `launchd` services, Apple system components, developer toolchains/CLI directories, and shared vendor folders.
-   - Separates findings into **High Confidence** (pre-checked) and **Review** (unchecked by default, including system-scope entries and shared vendor SDKs), with permanent per-group ignore support.
+   - Separates findings into **High Confidence** and **Review**, with permanent per-group ignore support. Only eligible user launch items with missing executables are selected by default. Review app data before selecting it.
 
 5. **File Manager (Space Analyzer + General File Browser)**
    - **Space Analyzer (`DiskSpaceAnalyzer`)**: Volume capacity bar, proportional folder breakdown, breadcrumb drill-down, and large/stale file filters (`≥ 50 MB`–`1 GB`, `> 90/180/365` days), strictly skipping symlinks, enforcing `st_dev` single-volume boundaries, deduplicating hardlinks by `(st_dev, st_ino)`, and skipping `SF_DATALESS` cloud placeholders.
@@ -325,7 +325,7 @@ mv MacSweep.app /Applications/
 #### Option B: Build, Test, Demo & Package from Source (`macOS 14.0+`)
 
 ```bash
-# 1. Run all 148 sandbox & regression checks
+# 1. Run all 156 sandbox & regression checks
 swift run MacSweepChecks
 
 # 2. Run a read-only live audit on this Mac (modifies nothing)

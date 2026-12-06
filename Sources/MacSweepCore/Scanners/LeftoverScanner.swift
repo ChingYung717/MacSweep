@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -73,7 +74,9 @@ public struct InstalledAppInventory: Sendable {
 
     public static func build(
         searchRoots: [URL]? = nil,
-        libraryIndex: LibraryIndex? = nil
+        libraryIndex: LibraryIndex? = nil,
+        additionalAppURLs: [URL] = [],
+        includeRunningApps: Bool? = nil
     ) -> InstalledAppInventory {
         let roots = searchRoots ?? [
             URL(fileURLWithPath: "/Applications"),
@@ -127,6 +130,7 @@ public struct InstalledAppInventory: Sendable {
         }
 
         func recordBundle(at url: URL, includeLocalized: Bool, isSystemRoot: Bool, bundleIDOnly: Bool = false) {
+            guard AppScanner.isBundleDirectory(url) else { return }
             let allowContainment = !isSystemRoot && !bundleIDOnly
             if !bundleIDOnly {
                 recordName(url.deletingPathExtension().lastPathComponent, allowContainment: allowContainment)
@@ -152,43 +156,88 @@ public struct InstalledAppInventory: Sendable {
             }
         }
 
-        func scanDir(_ dir: URL, depth: Int, isSystemRoot: Bool) {
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
-                options: [.skipsHiddenFiles]
-            ) else {
+        func enclosingApp(of url: URL) -> Bool {
+            url.deletingLastPathComponent().pathComponents.contains {
+                $0.lowercased().hasSuffix(".app")
+            }
+        }
+
+        var seenAppPaths = Set<String>()
+        func recordApp(at url: URL) {
+            guard let canonical = AppScanner.resolvedAppBundleDirectory(url) else { return }
+            guard seenAppPaths.insert(canonical.path).inserted else { return }
+            let isSystemRoot = canonical.path.hasPrefix("/System/")
+                || canonical.path.hasPrefix("/usr/")
+                || canonical.path.hasPrefix("/Library/Apple/")
+            if enclosingApp(of: canonical) {
+                recordBundle(at: canonical, includeLocalized: false, isSystemRoot: isSystemRoot, bundleIDOnly: true)
                 return
             }
-
-            for item in items {
-                if item.pathExtension.lowercased() == "app" {
-                    recordBundle(at: item, includeLocalized: true, isSystemRoot: isSystemRoot)
-                    // Embedded plugins/helpers record ONLY their CFBundleIdentifier (never loose names like
-                    // "Share Extension" or "QuickLookPreview" that would pollute `containmentNames`).
-                    for subDir in ["Contents/Library/LoginItems", "Contents/PlugIns", "Contents/XPCServices", "Contents/Applications"] {
-                        let nested = item.appendingPathComponent(subDir)
-                        if let nestedItems = try? fm.contentsOfDirectory(at: nested, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                            for nestedItem in nestedItems {
-                                recordBundle(at: nestedItem, includeLocalized: false, isSystemRoot: isSystemRoot, bundleIDOnly: true)
-                            }
-                        }
-                    }
-                    continue
-                }
-
-                if depth == 0 {
-                    let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                    if vals?.isDirectory == true && vals?.isPackage != true {
-                        scanDir(item, depth: 1, isSystemRoot: isSystemRoot)
-                    }
+            recordBundle(at: canonical, includeLocalized: true, isSystemRoot: isSystemRoot)
+            // Embedded helpers contribute IDs only. Their generic names aren't app ownership evidence.
+            for subDir in ["Contents/Library/LoginItems", "Contents/PlugIns", "Contents/XPCServices", "Contents/Applications"] {
+                guard let nestedItems = try? fm.contentsOfDirectory(
+                    at: canonical.appendingPathComponent(subDir), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                ) else { continue }
+                for nestedItem in nestedItems {
+                    recordBundle(at: nestedItem, includeLocalized: false, isSystemRoot: isSystemRoot, bundleIDOnly: true)
                 }
             }
         }
 
         for root in roots {
-            let isSys = root.standardizedFileURL.path.hasPrefix("/System/")
-            scanDir(root, depth: 0, isSystemRoot: isSys)
+            for item in AppScanner.applicationBundles(in: root, includeSymlinks: true) {
+                recordApp(at: item)
+            }
+        }
+
+        if searchRoots == nil {
+            // Spotlight discovers apps on indexed volumes and outside standard application folders.
+            // Check every result on disk since Spotlight can return stale paths.
+            let result = ProcessRunner.run(
+                executable: "/usr/bin/mdfind",
+                arguments: ["-0", "kMDItemContentType == 'com.apple.application-bundle'"],
+                timeout: 8
+            )
+            if result.succeeded {
+                for path in result.stdout.split(separator: "\0") where path.hasPrefix("/") {
+                    recordApp(at: URL(fileURLWithPath: String(path)))
+                }
+            }
+        }
+        // Launch Services can know a bundle by ID even when its volume is not indexed.
+        if searchRoots == nil, let libraryIndex {
+            var queried = Set<String>()
+            for entry in libraryIndex.entries {
+                let identifier = Self.stripContainerPrefixes(Self.stripUUIDSuffix(entry.stem).lowercased())
+                let candidates = [identifier, entry.launchLabel].compactMap { $0 } + entry.associatedBundleIDs
+                for candidate in candidates {
+                    let lower = candidate.lowercased()
+                    guard !lower.hasPrefix("com.apple."),
+                          LeftoverScanner.looksLikeReverseDNSBundleID(lower),
+                          !bundleIDs.contains(lower), queried.insert(lower).inserted,
+                          let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate),
+                          let resolvedURL = AppScanner.resolvedAppBundleDirectory(url),
+                          Bundle(url: resolvedURL)?.bundleIdentifier?.caseInsensitiveCompare(candidate) == .orderedSame else { continue }
+                    recordApp(at: resolvedURL)
+                }
+            }
+        }
+        for url in additionalAppURLs {
+            recordApp(at: url)
+        }
+
+        if includeRunningApps ?? (searchRoots == nil) {
+            for app in NSWorkspace.shared.runningApplications {
+                if let bundleID = app.bundleIdentifier { recordBundleID(bundleID) }
+                if let url = app.bundleURL {
+                    recordApp(at: url)
+                    if enclosingApp(of: url.resolvingSymlinksInPath()) { continue }
+                }
+                // Running process names (including system helpers/daemons like chronod, sharingd,
+                // WindowManager) must only participate in exact matching, never substring containment.
+                if let name = app.localizedName { recordName(name, allowContainment: false) }
+            }
         }
 
         // Also record active (non-orphaned) LaunchAgents/LaunchDaemons so live system updaters/drivers
@@ -203,11 +252,15 @@ public struct InstalledAppInventory: Sendable {
                 if let label = entry.launchLabel {
                     recordBundleID(label)
                 }
-                if let enclosing = StartupScanner.extractEnclosingApp(from: entry.launchProgramPaths) {
+                if let enclosing = StartupScanner.extractEnclosingApp(from: entry.launchProgramPaths),
+                   let resolved = AppScanner.resolvedAppBundleDirectory(URL(fileURLWithPath: enclosing.path)) {
+                    let isSys = resolved.path.hasPrefix("/System/")
+                        || resolved.path.hasPrefix("/usr/")
+                        || resolved.path.hasPrefix("/Library/Apple/")
                     recordBundle(
-                        at: URL(fileURLWithPath: enclosing.path),
+                        at: resolved,
                         includeLocalized: false,
-                        isSystemRoot: enclosing.path.hasPrefix("/System/"),
+                        isSystemRoot: isSys,
                         bundleIDOnly: false
                     )
                 }
@@ -279,6 +332,24 @@ public struct InstalledAppInventory: Sendable {
             }
         }
         return false
+    }
+
+    public func matches(_ entry: LibraryEntry) -> Bool {
+        let stem = Self.stripUUIDSuffix(entry.stem)
+        let strippedID = Self.stripContainerPrefixes(stem.lowercased())
+        if matchesEntry(stem: stem, fullName: entry.name, launchLabel: entry.launchLabel)
+            || entry.associatedBundleIDs.contains(where: { bundleIDs.contains($0.lowercased()) }) {
+            return true
+        }
+        // Confirmed-orphaned LaunchAgents/LaunchDaemons must not be suppressed by loose substring
+        // containment rules (e.g. orphaned `com.baidu.baidunetdisk-mac` when `BaiduNetdisk.app` is installed).
+        if entry.category == .launchAgents || entry.category == .launchDaemons {
+            return false
+        }
+        if LeftoverScanner.looksLikeReverseDNSBundleID(strippedID) {
+            return productPartContainsInstalledName(strippedID)
+        }
+        return plainNameContainsInstalledName(stem)
     }
 
     public static func stripContainerPrefixes(_ raw: String) -> String {
@@ -365,16 +436,12 @@ public struct LeftoverScanner: Sendable {
             }
 
             // Check if belongs to any currently installed app
-            if inventory.matchesEntry(stem: stem, fullName: entry.name, launchLabel: entry.launchLabel) {
+            if inventory.matches(entry) {
                 continue
             }
 
             let isReverseDNS = Self.looksLikeReverseDNSBundleID(strippedID)
             let isOrphanedLaunch = (entry.category == .launchAgents || entry.category == .launchDaemons)
-
-            if isReverseDNS && !isOrphanedLaunch && inventory.productPartContainsInstalledName(strippedID) {
-                continue
-            }
 
             var confidence: LeftoverConfidence
             if isOrphanedLaunch {
@@ -395,9 +462,6 @@ public struct LeftoverScanner: Sendable {
                       !stem.hasPrefix("_"),
                       stem.lowercased() != "(null)",
                       UUID(uuidString: stem) == nil else {
-                    continue
-                }
-                if inventory.plainNameContainsInstalledName(stem) {
                     continue
                 }
                 if Self.isSystemExecutableName(stem) {
@@ -434,7 +498,10 @@ public struct LeftoverScanner: Sendable {
                 url: entry.url,
                 category: entry.category,
                 size: nil,
-                isSelected: confidence == .high && !entry.isSystemScope,
+                // Missing from an inventory is insufficient proof of removal. Offline or unindexed
+                // volumes can still hold the app. Only confirmed orphaned user launch plists start selected.
+                isSelected: isOrphanedLaunch && confidence == .high && !entry.isSystemScope
+                    && !entry.launchProgramPaths.contains(where: { $0.hasPrefix("/Volumes/") }),
                 requiresAdmin: entry.requiresAdmin,
                 requiresReboot: entry.url.path.contains("/Audio/Plug-Ins/HAL/"),
                 isSystemScope: entry.isSystemScope,

@@ -148,7 +148,6 @@ public struct LibraryIndex: Sendable {
         ]
 
         var collected: [LibraryEntry] = []
-        let fm = FileManager.default
 
         func scanDirectory(
             base: URL,
@@ -161,7 +160,7 @@ public struct LibraryIndex: Sendable {
                 return
             }
             let dirURL = base.appendingPathComponent(relPath).standardizedFileURL
-            guard let children = try? fm.contentsOfDirectory(
+            guard let children = ScanDirectory.children(
                 at: dirURL,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
@@ -192,7 +191,7 @@ public struct LibraryIndex: Sendable {
                 // Expand shared vendor folders 1 level deeper instead of treating the entire vendor dir as one app.
                 if expandVendors && SafetyGuard.sharedVendorFolderNames.contains(lowerName) {
                     if safetyGuard.isContainedCanonicalSubpath(relativePath: childName, under: dirURL),
-                       let subItems = try? fm.contentsOfDirectory(
+                       let subItems = ScanDirectory.children(
                         at: child,
                         includingPropertiesForKeys: nil,
                         options: [.skipsHiddenFiles]
@@ -256,7 +255,7 @@ public struct LibraryIndex: Sendable {
         // Strictly excludes symlinks, shell/credential/developer tool dotfiles, and any path rejected by SafetyGuard.
         let homeURL = userLibraryURL.deletingLastPathComponent()
         if safetyGuard.isContainedDirectory(homeURL),
-           let homeItems = try? fm.contentsOfDirectory(
+           let homeItems = ScanDirectory.children(
             at: homeURL,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []

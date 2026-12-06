@@ -273,6 +273,16 @@ public final class CleanupCenterStore: ObservableObject {
         junkCategories.reduce(into: UInt64(0)) { $0 &+= visibleBytes(for: $1) }
     }
 
+    var selectedJunkSizeIsPartial: Bool {
+        junkCategories.contains(where: \.selectedSizeIsPartial)
+    }
+
+    var totalVisibleJunkSizeIsPartial: Bool {
+        junkCategories.contains { category in
+            visibleEntries(for: category).contains { !$0.isProtected && $0.sizeIsPartial }
+        }
+    }
+
     func filteredEntries(for category: JunkCategoryItem) -> [JunkEntry] {
         let base = visibleEntries(for: category)
         let q = junkSearchText.trimmingCharacters(in: .whitespacesAndNewlines)

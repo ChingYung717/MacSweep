@@ -11,6 +11,7 @@ struct SettingsSheet: View {
     @StateObject private var pathErrorBox = LocalState<String?>(nil)
     @StateObject private var suppressNextPathErrorClearBox = LocalState(false)
     @StateObject private var generalSaveErrorBox = LocalState<String?>(nil)
+    @StateObject private var showClearHistoryConfirmation = LocalState(false)
 
     typealias SettingsTab = SettingsSheetTab
 
@@ -44,15 +45,24 @@ struct SettingsSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
 
+            if state.preferencesUnavailable {
+                Text(l10n.preferencesLoadFailedWarning)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.danger)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     switch state.settingsTab {
                     case .general:
-                        generalSection
+                        generalSection.disabled(state.preferencesUnavailable)
                     case .permissions:
                         permissionsSection
                     case .protection:
-                        protectionSection
+                        protectionSection.disabled(state.preferencesUnavailable)
                     case .history:
                         historySection
                     }
@@ -60,6 +70,15 @@ struct SettingsSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 20)
             }
+        }
+        .alert(clearHistoryTitle, isPresented: $showClearHistoryConfirmation.value) {
+            Button(l10n.cancel, role: .cancel) {}
+            Button(clearHistoryTitle, role: .destructive) { state.clearHistory() }
+        } message: {
+            Text(l10n.t(
+                "现有清理记录会被永久删除，之后将从空白历史重新开始。",
+                "Existing cleanup history will be permanently deleted. New cleanup records will start from an empty history."
+            ))
         }
         .frame(width: 560, height: 470)
         .background(palette.detailBackground)
@@ -371,6 +390,12 @@ struct SettingsSheet: View {
 
     // MARK: - Cleanup History
 
+    private var clearHistoryTitle: String {
+        state.canResetUnreadableHistory
+            ? l10n.t("重置历史记录", "Reset Cleanup History")
+            : l10n.t("清空历史记录", "Clear Cleanup History")
+    }
+
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -378,16 +403,27 @@ struct SettingsSheet: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
                 Spacer()
-                if !state.cleanupHistory.isEmpty {
-                    Button(l10n.t("清空历史", "Clear History")) {
-                        state.clearHistory()
+                if !state.cleanupHistory.isEmpty || state.canResetUnreadableHistory {
+                    Button(clearHistoryTitle) {
+                        showClearHistoryConfirmation.value = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
 
-            if state.cleanupHistory.isEmpty {
+            if state.historyClearFailed {
+                Text(l10n.t("无法清空历史记录。", "Could not clear cleanup history."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.danger)
+            }
+            if state.historyUnavailable {
+                Text(state.canResetUnreadableHistory
+                     ? l10n.t("历史记录已损坏或超过大小上限。可重置历史以恢复记录功能。", "Cleanup history is damaged or exceeds its size limit. Reset history to resume recording.")
+                     : l10n.t("无法读取清理历史。请检查 history.json 及其权限。", "Could not load cleanup history. Check history.json and its permissions."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.warning)
+            } else if state.cleanupHistory.isEmpty {
                 Text(l10n.t("暂无清理记录。", "No cleanup history yet."))
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.tertiaryText)
@@ -419,7 +455,7 @@ struct SettingsSheet: View {
                             DisclosureGroup {
                                 VStack(alignment: .leading, spacing: 3) {
                                     ForEach(rec.removedPaths, id: \.self) { path in
-                                        Text(path)
+                                        Text(SafeFileReader.sanitizeForDisplay(path))
                                             .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundStyle(palette.secondaryText)
                                             .textSelection(.enabled)

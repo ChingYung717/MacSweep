@@ -287,7 +287,7 @@ struct ApplicationsView: View {
             Spacer(minLength: 4)
 
             if let total = app.totalSize {
-                Text(ByteFormatter.format(total))
+                Text((app.totalSizeIsPartial ? "≥ " : "") + ByteFormatter.format(total))
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(isSelected ? palette.primaryText : palette.secondaryText)
                     .monospacedDigit()
@@ -335,10 +335,13 @@ struct ApplicationsView: View {
 
     private func singleAppDetailPane(app: AppItem) -> some View {
         let isReset = (state.appActionMode == .reset)
-        let selectedServiceFiles = app.serviceFiles.filter(\.isSelected)
-        let selectedCount = selectedServiceFiles.count + (!isReset && state.includeAppBundleInRemoval && app.canUninstall ? 1 : 0)
+        let selectedServiceFiles = app.selectedServiceFiles
+        let includeBundle = !isReset && state.includeAppBundleInRemoval && app.canUninstall
+        let selectedCount = selectedServiceFiles.count + (includeBundle ? 1 : 0)
         let selectedBytes = selectedServiceFiles.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
-            + (!isReset && state.includeAppBundleInRemoval && app.canUninstall ? (app.bundleSize ?? 0) : 0)
+            + (includeBundle ? (app.bundleSize ?? 0) : 0)
+        let selectedSizeIsPartial = (includeBundle && (app.bundleSizeIsPartial || app.bundleSize == nil))
+            || selectedServiceFiles.contains { $0.sizeIsPartial || $0.size == nil }
         let grouped = groupedServiceFiles(app.serviceFiles)
 
         return VStack(spacing: 0) {
@@ -419,8 +422,8 @@ struct ApplicationsView: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(palette.warning)
                             Text(l10n.t(
-                                "另一个已安装的应用使用相同的 Bundle ID（\(app.bundleID)），服务文件为两者共享，默认不勾选。",
-                                "Another installed app uses the same bundle ID (\(app.bundleID)); service files are shared and unchecked by default."
+                                "另一个已安装的应用使用相同的 Bundle ID（\(app.bundleID)），共享服务文件已锁定。",
+                                "Another installed app uses the same bundle ID (\(app.bundleID)); shared service files are locked."
                             ))
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.secondaryText)
@@ -464,6 +467,7 @@ struct ApplicationsView: View {
                                 url: app.url,
                                 category: .application,
                                 size: app.bundleSize,
+                                sizeIsPartial: app.bundleSizeIsPartial,
                                 fileCount: app.bundleFileCount,
                                 folderCount: app.bundleFolderCount,
                                 isDirectory: true,
@@ -505,7 +509,7 @@ struct ApplicationsView: View {
                                     category: group.category,
                                     files: group.files,
                                     isMainAppSection: false,
-                                    disabled: !app.canUninstall
+                                    disabled: !app.canRemoveServiceFiles
                                 )
                             }
                         }
@@ -539,6 +543,7 @@ struct ApplicationsView: View {
             bottomActionBar(
                 selectedCount: selectedCount,
                 selectedBytes: selectedBytes,
+                sizeIsPartial: selectedSizeIsPartial,
                 buttonTitle: isReset ? l10n.resetApp : l10n.remove,
                 disabled: !app.canUninstall || selectedCount == 0 || state.isPerformingRemoval
             ) {
@@ -595,7 +600,7 @@ struct ApplicationsView: View {
                 Spacer()
 
                 if let total = app.totalSize {
-                    Text(ByteFormatter.format(total))
+                    Text((app.totalSizeIsPartial ? "≥ " : "") + ByteFormatter.format(total))
                         .font(.system(size: 17, weight: .bold, design: .rounded))
                         .foregroundStyle(palette.primaryText)
                         .monospacedDigit()
@@ -780,7 +785,7 @@ struct ApplicationsView: View {
                             .foregroundStyle(palette.tertiaryText)
                     }
                     Spacer()
-                    Text(ByteFormatter.format(app.bundleSize ?? 0))
+                    Text((app.bundleSizeIsPartial || app.bundleSize == nil ? "≥ " : "") + ByteFormatter.format(app.bundleSize ?? 0))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()
@@ -803,8 +808,8 @@ struct ApplicationsView: View {
                 let (catFiles, catFolders) = categoryFileFolderCounts(group.files)
                 HStack(spacing: 10) {
                     SweepCheckbox(
-                        isChecked: allSelected,
-                        isDisabled: !app.canUninstall,
+                        isChecked: allSelected && app.canRemoveServiceFiles,
+                        isDisabled: !app.canRemoveServiceFiles,
                         palette: palette
                     ) {
                         state.toggleServiceCategory(appID: app.id, category: group.category, selected: !allSelected)
@@ -818,7 +823,7 @@ struct ApplicationsView: View {
                             .foregroundStyle(palette.tertiaryText)
                     }
                     Spacer()
-                    Text(ByteFormatter.format(catBytes))
+                    Text((group.files.contains { $0.sizeIsPartial || $0.size == nil } ? "≥ " : "") + ByteFormatter.format(catBytes))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(palette.secondaryText)
                         .monospacedDigit()
@@ -854,9 +859,12 @@ struct ApplicationsView: View {
     }
 
     private func batchSummaryDetailPane(apps: [AppItem]) -> some View {
-        let totalFiles = apps.reduce(0) { $0 + 1 + $1.serviceFiles.filter(\.isSelected).count }
+        let totalSizeIsPartial = apps.contains {
+            $0.bundleSizeIsPartial || $0.bundleSize == nil || $0.selectedServiceFiles.contains { $0.sizeIsPartial || $0.size == nil }
+        }
+        let totalFiles = apps.reduce(0) { $0 + 1 + $1.selectedServiceFiles.count }
         let totalBytes = apps.reduce(Int64(0)) { acc, app in
-            acc + (app.bundleSize ?? 0) + app.serviceFiles.filter(\.isSelected).reduce(0) { $0 + ($1.size ?? 0) }
+            acc + (app.bundleSize ?? 0) + app.selectedServiceFiles.reduce(0) { $0 + ($1.size ?? 0) }
         }
 
         return VStack(spacing: 0) {
@@ -865,12 +873,12 @@ struct ApplicationsView: View {
                     Text(l10n.isChinese ? "已勾选 \(apps.count) 个应用程序" : "\(apps.count) Applications Selected")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(palette.primaryText)
-                    Text(l10n.t("将一并清理这些应用本体及其全部关联服务文件", "All selected app bundles and associated service files will be removed"))
+                    Text(l10n.t("将清理选中的应用本体及服务文件", "Selected app bundles and service files will be removed"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.secondaryText)
                 }
                 Spacer()
-                Text(ByteFormatter.format(totalBytes))
+                Text((totalSizeIsPartial ? "≥ " : "") + ByteFormatter.format(totalBytes))
                     .font(.system(size: 16, weight: .bold, design: .rounded))
                     .foregroundStyle(palette.accent)
             }
@@ -890,14 +898,16 @@ struct ApplicationsView: View {
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(palette.primaryText)
                                 Text(l10n.isChinese
-                                     ? "应用本体 + \(app.serviceFiles.filter(\.isSelected).count) 个服务文件"
-                                     : "App bundle + \(app.serviceFiles.filter(\.isSelected).count) service files")
+                                     ? "应用本体 + \(app.selectedServiceFiles.count) 个服务文件"
+                                     : "App bundle + \(app.selectedServiceFiles.count) service files")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(palette.secondaryText)
                             }
                             Spacer()
-                            let appSelectedBytes = (app.bundleSize ?? 0) + app.serviceFiles.filter(\.isSelected).reduce(0) { $0 + ($1.size ?? 0) }
-                            Text(ByteFormatter.format(appSelectedBytes))
+                            let appSelectedBytes = (app.bundleSize ?? 0) + app.selectedServiceFiles.reduce(0) { $0 + ($1.size ?? 0) }
+                            let appSelectedSizeIsPartial = app.bundleSizeIsPartial || app.bundleSize == nil
+                                || app.selectedServiceFiles.contains { $0.sizeIsPartial || $0.size == nil }
+                            Text((appSelectedSizeIsPartial ? "≥ " : "") + ByteFormatter.format(appSelectedBytes))
                                 .font(.system(size: 12.5, weight: .medium, design: .rounded))
                                 .foregroundStyle(palette.secondaryText)
                             Button {
@@ -925,6 +935,7 @@ struct ApplicationsView: View {
             bottomActionBar(
                 selectedCount: totalFiles,
                 selectedBytes: totalBytes,
+                sizeIsPartial: totalSizeIsPartial,
                 buttonTitle: l10n.remove,
                 disabled: totalFiles == 0 || state.isPerformingRemoval
             ) {
@@ -948,7 +959,7 @@ struct ApplicationsView: View {
 
         return VStack(spacing: 4) {
             HStack(spacing: 8) {
-                SweepCheckbox(isChecked: allSelected, isDisabled: disabled, palette: palette) {
+                SweepCheckbox(isChecked: allSelected && !disabled, isDisabled: disabled, palette: palette) {
                     if isMainAppSection {
                         state.includeAppBundleInRemoval.toggle()
                     } else {
@@ -990,7 +1001,7 @@ struct ApplicationsView: View {
                         .lineLimit(1)
                 }
 
-                Text(ByteFormatter.format(categoryBytes))
+                Text((files.contains { $0.sizeIsPartial || $0.size == nil } ? "≥ " : "") + ByteFormatter.format(categoryBytes))
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(palette.secondaryText)
                     .monospacedDigit()
@@ -1057,13 +1068,14 @@ struct ApplicationsView: View {
     private func bottomActionBar(
         selectedCount: Int,
         selectedBytes: Int64,
+        sizeIsPartial: Bool,
         buttonTitle: String,
         disabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.selectedSummary(count: selectedCount, bytes: selectedBytes))
+                Text(l10n.selectedSummary(count: selectedCount, bytes: selectedBytes, sizeIsPartial: sizeIsPartial))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
                 Text(state.preferences.defaultRemovalMode == .trash ? l10n.moveToTrashOption : l10n.permanentDeleteOption)

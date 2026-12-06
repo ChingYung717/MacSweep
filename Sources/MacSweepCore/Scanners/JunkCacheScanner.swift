@@ -149,7 +149,7 @@ public struct JunkCacheScanner: Sendable {
         let startedAt = Date()
         try Task.checkCancellation()
 
-        let runningApps = resolveRunningApps()
+        let runningApps = Self.resolveRunningApps(environment: environment)
         var claimedCanonicalPaths = Set<String>()
         var lastProgressEmit = Date.distantPast
         var discoveredCount = 0
@@ -198,7 +198,7 @@ public struct JunkCacheScanner: Sendable {
 
         // 4. Logs & Crash Reports
         emitProgress(category: .logs, path: environment.homeDirectory.appendingPathComponent("Library/Logs").path, force: true)
-        let logSpecsPending = try scanLogsAndCrashReports()
+        let logSpecsPending = try scanLogsAndCrashReports(runningApps: runningApps)
         discoveredCount += logSpecsPending.count
 
         // 5. User Trash (~/.Trash/* children only)
@@ -218,13 +218,15 @@ public struct JunkCacheScanner: Sendable {
             var entries: [JunkEntry] = []
             entries.reserveCapacity(specs.count)
             for spec in specs {
-                let measuredBytes = UInt64(max(0, measuredMap[spec.url.standardizedFileURL.path]?.bytes ?? 0))
+                let measurement = measuredMap[spec.url.standardizedFileURL.path]
+                let measuredBytes = UInt64(max(0, measurement?.bytes ?? 0))
                 entries.append(JunkEntry(
                     url: spec.url,
                     name: spec.name,
                     category: spec.category,
                     subgroup: spec.subgroup,
                     bytes: measuredBytes,
+                    sizeIsPartial: measurement?.isTruncated ?? true,
                     isDirectory: spec.isDirectory,
                     isSelected: spec.isSelected,
                     requiresAdmin: spec.requiresAdmin,
@@ -654,7 +656,7 @@ public struct JunkCacheScanner: Sendable {
             return
         }
         guard claimedCanonicalPaths.insert(key).inserted else { return }
-        let runningName = matchRunningApp(forCacheName: child.name, runningApps: runningApps)
+        let runningName = Self.matchRunningApp(in: [subgroup, child.name].compactMap { $0 }, runningApps: runningApps)
         let blocked = runningName != nil
         let reqAdmin = safetyGuard.requiresAdmin(for: child.url)
         results.append(PendingEntrySpec(
@@ -676,7 +678,7 @@ public struct JunkCacheScanner: Sendable {
         ))
     }
 
-    private func scanLogsAndCrashReports() throws -> [PendingEntrySpec] {
+    private func scanLogsAndCrashReports(runningApps: RunningAppSnapshot) throws -> [PendingEntrySpec] {
         var results: [PendingEntrySpec] = []
         var seenPaths = Set<String>()
 
@@ -719,6 +721,7 @@ public struct JunkCacheScanner: Sendable {
                         appendLogEntryIfValid(
                             sub,
                             subgroup: "\(subgroup) / \(child.name)",
+                            vendor: child.name,
                             expectedCanonicalRootLower: normCanonicalRoot,
                             forceAdmin: forceAdmin,
                             seenPaths: &seenPaths,
@@ -741,6 +744,7 @@ public struct JunkCacheScanner: Sendable {
         func appendLogEntryIfValid(
             _ child: RawChild,
             subgroup: String,
+            vendor: String? = nil,
             expectedCanonicalRootLower: String,
             forceAdmin: Bool,
             seenPaths: inout Set<String>,
@@ -756,22 +760,25 @@ public struct JunkCacheScanner: Sendable {
             let key = canonicalClaimKey(for: child.url)
             guard seenPaths.insert(key).inserted else { return }
             let reqAdmin = forceAdmin || safetyGuard.requiresAdmin(for: child.url)
+            let runningName = Self.matchRunningApp(in: [vendor, child.name].compactMap { $0 }, runningApps: runningApps)
+            let blocked = runningName != nil
             results.append(PendingEntrySpec(
                 url: child.url,
                 name: child.name,
                 category: .logs,
                 subgroup: subgroup,
                 isDirectory: child.isDirectory,
-                isSelected: !reqAdmin,
+                isSelected: !blocked && !reqAdmin,
                 requiresAdmin: reqAdmin,
                 isUserImmutable: child.isUserImmutable,
                 isHidden: child.isHidden,
                 expectedCanonicalParent: canonicalParent,
-                isRunningAppBlocked: false,
-                runningAppName: nil,
+                isRunningAppBlocked: blocked,
+                runningAppName: runningName,
                 browserBundleID: nil,
-                safetyReason: reqAdmin ? "System log (requires administrator privileges)" : nil,
-                isRecommendedSafe: !reqAdmin
+                safetyReason: runningName.map { "Quit \($0) before clearing logs" }
+                    ?? (reqAdmin ? "System log (requires administrator privileges)" : nil),
+                isRecommendedSafe: !blocked && !reqAdmin
             ))
         }
 
@@ -992,46 +999,64 @@ public struct JunkCacheScanner: Sendable {
         let bundleIDsLower: Set<String>
         let displayNameByBundleIDLower: [String: String]
         let namesLower: [String: String]
+        let vendorNamespaceOwners: [String: String]
     }
 
-    private func resolveRunningApps() -> RunningAppSnapshot {
-        if let injectedIDs = environment.runningBundleIDs {
-            let lowerIDs = Set(injectedIDs.map { $0.lowercased() })
-            var nameMap: [String: String] = [:]
-            if let injectedNames = environment.runningAppNames {
-                for n in injectedNames {
-                    nameMap[n.lowercased()] = n
-                }
-            }
-            return RunningAppSnapshot(
-                bundleIDsLower: lowerIDs,
-                displayNameByBundleIDLower: [:],
-                namesLower: nameMap
-            )
-        }
-        var lowerIDs = Set<String>()
-        var byID: [String: String] = [:]
+    private static func runningNameKey(_ name: String) -> String {
+        name.precomposedStringWithCanonicalMapping.lowercased()
+            .filter { !$0.isWhitespace }
+    }
+
+    private static func resolveRunningApps(environment: JunkScannerEnvironment) -> RunningAppSnapshot {
+        var bundleIDs = Set<String>()
+        var displayNames: [String: String] = [:]
         var names: [String: String] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier?.lowercased(), !bid.isEmpty {
-                lowerIDs.insert(bid)
-                if let locName = app.localizedName, !locName.isEmpty {
-                    byID[bid] = locName
-                }
-            }
-            if let locName = app.localizedName, !locName.isEmpty {
-                names[locName.lowercased()] = locName
+        var vendorNamespaceOwners: [String: String] = [:]
+
+        func recordName(_ candidate: String, displayName: String, isProductName: Bool = true) {
+            let key = runningNameKey(candidate)
+            let isVendorName = SafetyGuard.sharedVendorFolderNames.contains(key)
+            guard !key.isEmpty,
+                  !ServiceFileMatcher.genericExecutableNames.contains(key),
+                  !ServiceFileMatcher.genericStopWords.contains(key) || (isVendorName && isProductName) else { return }
+            names[key] = displayName
+            if isVendorName && isProductName {
+                vendorNamespaceOwners[key] = displayName
             }
         }
-        if let injectedNames = environment.runningAppNames {
-            for n in injectedNames {
-                names[n.lowercased()] = n
+
+        func recordID(_ id: String, displayName: String?) {
+            let lowerID = id.lowercased()
+            guard !lowerID.isEmpty else { return }
+            bundleIDs.insert(lowerID)
+            displayNames[lowerID] = displayName ?? id
+            if let product = lowerID.split(separator: ".").last, product.count >= 3 {
+                recordName(String(product), displayName: displayName ?? id)
             }
+        }
+
+        if let injectedIDs = environment.runningBundleIDs {
+            for id in injectedIDs.sorted() { recordID(id, displayName: nil) }
+        } else {
+            for app in NSWorkspace.shared.runningApplications {
+                if let id = app.bundleIdentifier { recordID(id, displayName: app.localizedName) }
+                let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent
+                for name in [app.localizedName, bundleName].compactMap({ $0 }) {
+                    recordName(name, displayName: app.localizedName ?? name)
+                }
+                if let executableName = app.executableURL?.lastPathComponent {
+                    recordName(executableName, displayName: app.localizedName ?? executableName, isProductName: false)
+                }
+            }
+        }
+        for name in environment.runningAppNames ?? [] {
+            recordName(name, displayName: name)
         }
         return RunningAppSnapshot(
-            bundleIDsLower: lowerIDs,
-            displayNameByBundleIDLower: byID,
-            namesLower: names
+            bundleIDsLower: bundleIDs,
+            displayNameByBundleIDLower: displayNames,
+            namesLower: names,
+            vendorNamespaceOwners: vendorNamespaceOwners
         )
     }
 
@@ -1044,22 +1069,73 @@ public struct JunkCacheScanner: Sendable {
         if runningApps.bundleIDsLower.contains(lowerID) {
             return runningApps.displayNameByBundleIDLower[lowerID] ?? appName
         }
-        if let matched = runningApps.namesLower[appName.lowercased()] {
+        if let matched = runningApps.namesLower[Self.runningNameKey(appName)] {
             return matched
         }
         return nil
     }
 
-    private func matchRunningApp(
-        forCacheName cacheName: String,
-        runningApps: RunningAppSnapshot
-    ) -> String? {
-        let lower = cacheName.lowercased()
-        if runningApps.bundleIDsLower.contains(lower) {
-            return runningApps.displayNameByBundleIDLower[lower] ?? cacheName
+    private static func matchRunningApp(in pathComponents: [String], runningApps: RunningAppSnapshot) -> String? {
+        // In a shared directory such as Google/Chrome, resolve Chrome as a product first.
+        // An exact namesake app (such as Dropbox) can also own files directly under its namespace.
+        let vendor = pathComponents.first.map(runningNameKey).flatMap {
+            pathComponents.count > 1 && SafetyGuard.sharedVendorFolderNames.contains($0) ? $0 : nil
         }
-        if let exactName = runningApps.namesLower[lower] {
-            return exactName
+        for component in pathComponents.dropFirst(vendor == nil ? 0 : 1).reversed() {
+            let normalized = component.precomposedStringWithCanonicalMapping.lowercased()
+            // Match a complete ID before treating a final ".app" as a file extension.
+            if let displayName = runningApps.displayNameByBundleIDLower[normalized] { return displayName }
+
+            var stem = LibraryEntry.stripKnownSuffixes(from: normalized)
+            while !stem.isEmpty {
+                if let displayName = runningApps.displayNameByBundleIDLower[stem]
+                    ?? runningApps.namesLower[runningNameKey(stem)] {
+                    return displayName
+                }
+                if stem.split(separator: ".").count >= 3,
+                   let id = runningApps.bundleIDsLower.sorted().first(where: {
+                       stem.hasPrefix($0 + ".") || $0.hasPrefix(stem + ".")
+                   }) {
+                    return runningApps.displayNameByBundleIDLower[id] ?? id
+                }
+
+                // Peel known variants, version numbers, and crash report dates. Arbitrary
+                // product-name prefixes cannot establish ownership of another app's data.
+                guard let suffix = stem.range(
+                    of: #"[-_][0-9]{4}-[0-9]{2}-[0-9]{2}(?:[-_.].*)?$|[-_.\s]+(?:headless(?:[-_ ]shell)?|helper(?:\s*\([^)]*\))?|renderer|canary|beta|nightly|insiders?|preview|dev|stable)$|(?:[-_\s]*v?[0-9]+(?:\.[0-9]+)+|[-_.\s]+v?[0-9]+|20[0-9]{2})$"#,
+                    options: .regularExpression
+                ) else { break }
+                stem.removeSubrange(suffix)
+            }
+        }
+        return vendor.flatMap { runningApps.vendorNamespaceOwners[$0] }
+    }
+
+    /// Uses a fresh process snapshot immediately before removing scanned cache and log paths.
+    public static func runningAppUsingCacheOrLog(in urls: [URL], homeDirectory: URL) -> String? {
+        runningAppUsingCacheOrLog(in: urls, environment: JunkScannerEnvironment(homeDirectory: homeDirectory))
+    }
+
+    static func runningAppUsingCacheOrLog(in urls: [URL], environment: JunkScannerEnvironment) -> String? {
+        let snapshot = resolveRunningApps(environment: environment)
+        let home = environment.homeDirectory
+        let userLogs = home.appendingPathComponent("Library/Logs")
+        let systemLogs = environment.systemLogsDirectory
+        let roots = [
+            home.appendingPathComponent("Library/Caches"),
+            userLogs.appendingPathComponent("DiagnosticReports"),
+            userLogs,
+            home.appendingPathComponent("Library/Application Support/CrashReporter"),
+            systemLogs.appendingPathComponent("DiagnosticReports"),
+            systemLogs
+        ].map { $0.standardizedFileURL.pathComponents }
+
+        for url in urls {
+            let components = url.standardizedFileURL.pathComponents
+            if let root = roots.first(where: { components.starts(with: $0) }),
+               let name = Self.matchRunningApp(in: Array(components.dropFirst(root.count)), runningApps: snapshot) {
+                return name
+            }
         }
         return nil
     }

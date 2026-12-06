@@ -490,12 +490,9 @@ struct FileManagerView: View {
                 .keyboardShortcut(".", modifiers: [.command, .shift])
                 .help(l10n.includeHiddenFilesHelp)
 
-                if store.isAnalyzerFilterActive {
+                if store.isAnalyzerFilterActive || !store.selectedAnalyzerNodeIDs.isEmpty {
                     Button {
-                        store.analyzerSizePreset = .all
-                        store.analyzerAgePreset = .all
-                        store.analyzerSearchText = ""
-                        store.recomputeAnalyzerFilter()
+                        store.clearAnalyzerSelectionAndFilters()
                     } label: {
                         Text(l10n.deselectAll)
                             .font(.system(size: 11, weight: .medium))

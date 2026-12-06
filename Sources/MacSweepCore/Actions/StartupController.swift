@@ -45,6 +45,7 @@ public struct LaunchUnloadReport: Sendable {
     public let stillLoadedPlists: Set<String>
     public let cancelledByUser: Bool
     public let errorMessage: String?
+    public let completionUnconfirmed: Bool
 }
 
 public struct StartupController: Sendable {
@@ -390,7 +391,16 @@ public struct StartupController: Sendable {
                     unloadedPlists: [],
                     stillLoadedPlists: Set(targets.map { $0.plistURL.standardizedFileURL.path }),
                     cancelledByUser: true,
-                    errorMessage: nil
+                    errorMessage: nil,
+                    completionUnconfirmed: false
+                )
+            } catch PrivilegedError.completionUnconfirmed {
+                return LaunchUnloadReport(
+                    unloadedPlists: [],
+                    stillLoadedPlists: Set(targets.map { $0.plistURL.standardizedFileURL.path }),
+                    cancelledByUser: false,
+                    errorMessage: PrivilegedError.completionUnconfirmed.localizedDescription,
+                    completionUnconfirmed: true
                 )
             } catch let PrivilegedError.commandFailed(detail) {
                 record(systemTargets, stderr: detail, succeeded: false)
@@ -404,7 +414,7 @@ public struct StartupController: Sendable {
         if !userTargets.isEmpty {
             let cmd = Self.buildUnloadShellCommand(targets: userTargets, launchctl: launchctlPath)
             let res = ProcessRunner.run(executable: "/bin/sh", arguments: ["-c", cmd])
-            record(userTargets, stderr: res.stderr, succeeded: res.succeeded)
+            record(userTargets, stderr: res.exitCode < 0 ? "" : res.stderr, succeeded: res.succeeded)
             if !res.succeeded { errors.append(res.stderr) }
         }
 
@@ -415,8 +425,9 @@ public struct StartupController: Sendable {
         return LaunchUnloadReport(
             unloadedPlists: unloaded,
             stillLoadedPlists: stillLoaded,
-            cancelledByUser: false,
-            errorMessage: message.isEmpty ? nil : message
+            cancelledByUser: Task.isCancelled,
+            errorMessage: message.isEmpty ? nil : message,
+            completionUnconfirmed: false
         )
     }
 }

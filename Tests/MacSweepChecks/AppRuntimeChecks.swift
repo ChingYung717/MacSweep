@@ -487,6 +487,40 @@ func runAppRuntimeChecks(_ runner: CheckRunner) {
         }
     }
 
+    runner.run("Shared app service files and cleared analyzer selections cannot enter removal") {
+        try MainActor.assumeIsolated {
+            let state = AppState(launchOptions: DemoLaunchOptions(isDemoMode: true))
+            guard var app = state.apps.first(where: { $0.canUninstall && !$0.serviceFiles.isEmpty }) else {
+                throw CheckFailure(message: "Expected a removable demo app with service files")
+            }
+            app.sharesBundleIDWithOtherApp = true
+            app.serviceFiles[0].isSelected = false
+            let file = app.serviceFiles[0]
+            state.droppedApp = app
+            state.toggleServiceFile(appID: app.id, fileID: file.id)
+            state.toggleServiceCategory(appID: app.id, category: file.category, selected: true)
+            try checkEqual(state.droppedApp?.serviceFiles[0].isSelected, false)
+
+            // A previously selected service file must be ignored even if selection state is stale.
+            state.droppedApp?.serviceFiles[0].isSelected = true
+            state.prepareRemovalForCurrentApps()
+            try checkEqual(state.pendingConfirmation?.targets.map(\.url), [app.url])
+            try checkEqual(state.pendingConfirmation?.packageIDsToForget, [])
+
+            let store = state.fileManagerStore
+            store.analyzerSearchText = "Studio"
+            store.recomputeAnalyzerFilter()
+            store.selectedAnalyzerNodeIDs = ["selection-from-filter"]
+            store.analyzerSearchText = ""
+            store.recomputeAnalyzerFilter()
+            try check(store.selectedAnalyzerNodeIDs.isEmpty)
+
+            store.selectedAnalyzerNodeIDs = ["selection-from-tree"]
+            store.clearAnalyzerSelectionAndFilters()
+            try check(store.selectedAnalyzerNodeIDs.isEmpty)
+        }
+    }
+
     runner.run("Hidden-file UI store toggles: FileManagerStore & CleanupCenterStore (Large, Duplicates, Junk deselect safety)") {
         try MainActor.assumeIsolated {
             let demoState = AppState(launchOptions: DemoLaunchOptions(isDemoMode: true))

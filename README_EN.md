@@ -47,7 +47,7 @@ MacSweep/
 │                                       # AppIconView, AnalyzerCapacityComponents, FileInspectorView,
 │                                       # QuickLookPreviewController
 ├── Tests/
-│   ├── MacSweepChecks/                 # 148 sandbox & regression checks (+ read-only --live-audit)
+│   ├── MacSweepChecks/                 # 156 sandbox & regression checks (+ read-only --live-audit)
 │   └── MacSweepE2E/                    # Standalone black-box E2E suite (154 strict checks)
 ├── scripts/
 │   ├── generate_icon.swift             # Programmatic squircle icon generator
@@ -182,7 +182,7 @@ mv MacSweep.app /Applications/
 ### Option B: Build, Test, Demo & Launch from Source
 
 ```bash
-# Run all 148 sandbox & regression checks
+# Run all 156 sandbox & regression checks
 swift run MacSweepChecks
 
 # Run a read-only audit on the current Mac
@@ -217,7 +217,7 @@ swift run MacSweepApp --demo-mode --export-screenshots docs/screenshots
   - `⌘,` opens Settings (General & Appearance, Permissions, Skip List, Cleanup History).
   - `⌘⇧.` toggles hidden files in the File Browser.
   - `Space` toggles QuickLook preview on the selected file.
-- **Local Storage**: `~/Library/Application Support/MacSweep/` stores `preferences.json` and `history.json` (up to 100 recent records with exact removed paths). No data ever leaves your Mac.
+- **Local Storage**: `~/Library/Application Support/MacSweep/` stores `preferences.json` and `history.json` (up to 100 recent records within 4 MiB, with up to 256 paths per record). No data ever leaves your Mac.
 
 ---
 

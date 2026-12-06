@@ -42,6 +42,7 @@ public struct ServiceFile: Identifiable, Hashable, Sendable {
     public let url: URL
     public let category: ServiceFileCategory
     public var size: Int64?
+    public var sizeIsPartial: Bool
     public var fileCount: Int?
     public var folderCount: Int?
     public let isDirectory: Bool
@@ -59,6 +60,7 @@ public struct ServiceFile: Identifiable, Hashable, Sendable {
         url: URL,
         category: ServiceFileCategory,
         size: Int64? = nil,
+        sizeIsPartial: Bool = false,
         fileCount: Int? = nil,
         folderCount: Int? = nil,
         isDirectory: Bool? = nil,
@@ -75,6 +77,7 @@ public struct ServiceFile: Identifiable, Hashable, Sendable {
         self.url = url
         self.category = category
         self.size = size
+        self.sizeIsPartial = sizeIsPartial
         self.fileCount = fileCount
         self.folderCount = folderCount
         if let isDirectory, let isSymbolicLink {

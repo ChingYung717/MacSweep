@@ -536,7 +536,7 @@ struct ResourceReleaseView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
 
-            Text(ByteFormatter.format(item.bytes))
+            Text((item.sizeIsPartial ? "≥ " : "") + ByteFormatter.format(item.bytes))
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(palette.primaryText)
                 .monospacedDigit()

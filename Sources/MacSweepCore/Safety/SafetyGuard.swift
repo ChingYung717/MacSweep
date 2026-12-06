@@ -28,13 +28,19 @@ public struct SafetyGuard: Sendable {
     private let immutableBarePrefixesLower: [String]
     private let protectedPathsLower: Set<String>
     private let homePrefixesLower: [String]
+    private let userProtectionUnavailable: Bool
+    private let inspectAppBundleMetadata: Bool
 
     public init(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         selfBundlePath: String? = Bundle.main.bundlePath,
         protectedPaths: [String] = [],
-        protectedBundleIDs: [String] = []
+        protectedBundleIDs: [String] = [],
+        userProtectionUnavailable: Bool = false,
+        inspectAppBundleMetadata: Bool = true
     ) {
+        self.userProtectionUnavailable = userProtectionUnavailable
+        self.inspectAppBundleMetadata = inspectAppBundleMetadata
         let stdHome = homeDirectory.standardizedFileURL.path
         let resHome = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path
         let realHome = Self.posixRealpath(stdHome)
@@ -788,6 +794,7 @@ public struct SafetyGuard: Sendable {
     /// True if a bundle ID or path is explicitly marked protected by the user
     /// (case-, Unicode-normalization-, and symlink-safe, including descendants/ancestors).
     public func isUserProtected(bundleID: String?, url: URL) -> Bool {
+        if userProtectionUnavailable { return true }
         if let bundleID, matchesProtectedBundleID(bundleID) {
             return true
         }
@@ -866,6 +873,9 @@ public struct SafetyGuard: Sendable {
     /// Validates raw standardized path, Foundation symlink-resolved path, AND POSIX `realpath(3)` before any deletion.
     /// Note: Deletion itself always targets the raw URL (never following symlinks).
     public func validateForRemoval(_ url: URL) -> RemovalValidationResult {
+        if userProtectionUnavailable {
+            return .blocked(reason: "User protection settings could not be loaded")
+        }
         if !Self.isValidURLPath(url) {
             return .blocked(reason: "Cannot remove root or invalid filesystem path")
         }
@@ -1086,7 +1096,7 @@ public struct SafetyGuard: Sendable {
     }
 
     private func matchesProtectedAppBundle(at url: URL) -> Bool {
-        guard !protectedBundleIDs.isEmpty else {
+        guard inspectAppBundleMetadata, !protectedBundleIDs.isEmpty else {
             return false
         }
         var checkedBundlePaths = Set<String>()

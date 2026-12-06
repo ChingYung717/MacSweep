@@ -108,6 +108,26 @@ private func setModificationDate(_ date: Date, for url: URL) throws {
     try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
 }
 
+// Run against the real default path resolver in a child with a disposable user home.
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--probe-memory-release-history" {
+    let home = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+    let expected = home.appendingPathComponent("Library/Application Support").resolvingSymlinksInPath().path
+    guard FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+        .first?.resolvingSymlinksInPath().path == expected else {
+        fputs("Foundation did not resolve the isolated application support directory.\n", stderr)
+        exit(EXIT_FAILURE)
+    }
+
+    let executor = PrivilegedExecutor(
+        safetyGuard: SafetyGuard(homeDirectory: home, selfBundlePath: nil),
+        adminShellRunner: { _ in ProcessResult(exitCode: 0, stdout: "", stderr: "") }
+    )
+    let service = MemoryReleaseService(privilegedExecutor: executor)
+    _ = try await service.releaseMemory(allowElevation: false)
+    _ = try await service.releaseMemory(allowElevation: true)
+    exit(EXIT_SUCCESS)
+}
+
 let runner = E2ERunner(probeName: "E2EM3Probe")
 
 // MARK: - Feature F6: Junk & Cache Cleaner (6 Tier 1 + 6 Tier 2 = 12 Cases)
@@ -1551,19 +1571,27 @@ runner.register(
     defer { sandbox.cleanup() }
 
     let sentinel = try sandbox.createFile("Work/sentinel.txt", utf8: "untouched")
-    let defaultHistoryStore = CleanupHistoryStore()
-    let beforeHistory = defaultHistoryStore.load()
+    let home = sandbox.url("Home")
+    let historyURL = home.appendingPathComponent("Library/Application Support/MacSweep/history.json")
+    let historyStore = CleanupHistoryStore(fileURL: historyURL)
+    let record = CleanupRecord(actionTitle: "Fixture", mode: .trash, itemCount: 1, freedBytes: 8, removedPaths: ["fixture.txt"])
+    try E2ERunner.expect(historyStore.append(record), "Could not seed isolated default cleanup history")
+    let beforeData = try Data(contentsOf: historyURL)
+    let beforeAttributes = try FileManager.default.attributesOfItem(atPath: historyURL.path)
 
-    let sg = SafetyGuard(selfBundlePath: nil)
-    let mockedExecutor = PrivilegedExecutor(
-        safetyGuard: sg,
-        adminShellRunner: { _ in ProcessResult(exitCode: 0, stdout: "", stderr: "") }
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    let child = await ProcessProbe.runAsync(
+        executable: executable,
+        arguments: ["--probe-memory-release-history", home.path],
+        environment: ["HOME": home.path, "CFFIXED_USER_HOME": home.path],
+        timeoutSeconds: 10
     )
-    let service = MemoryReleaseService(privilegedExecutor: mockedExecutor)
-    _ = try await service.releaseMemory(allowElevation: false)
-    _ = try await service.releaseMemory(allowElevation: true)
-
-    try E2ERunner.expectEqual(defaultHistoryStore.load(), beforeHistory, "Memory release must not log CleanupHistoryStore entries")
+    try E2ERunner.expect(child.exitCode == 0 && !child.timedOut, "Memory release child failed in its isolated home")
+    let afterAttributes = try FileManager.default.attributesOfItem(atPath: historyURL.path)
+    try E2ERunner.expect(try Data(contentsOf: historyURL) == beforeData
+                        && afterAttributes[.modificationDate] as? Date == beforeAttributes[.modificationDate] as? Date
+                        && afterAttributes[.systemFileNumber] as? NSNumber == beforeAttributes[.systemFileNumber] as? NSNumber,
+                        "Memory release wrote to the default cleanup history")
     let workChildren = try FileManager.default.contentsOfDirectory(at: sandbox.url("Work"), includingPropertiesForKeys: nil)
     try E2ERunner.expectEqual(workChildren.map(\.lastPathComponent), ["sentinel.txt"], "Memory release must not create or delete files in sandbox")
     try E2ERunner.expectEqual(try String(contentsOf: sentinel, encoding: .utf8), "untouched")

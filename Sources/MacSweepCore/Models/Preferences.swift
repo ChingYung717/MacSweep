@@ -89,7 +89,7 @@ public final class PreferencesStore: @unchecked Sendable {
             }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard let data = try? encoder.encode(prefs) else { return false }
+            guard let data = try? encoder.encode(prefs), data.count <= Self.maxBytes else { return false }
             return SafeFileReader.writePrivateAtomically(data, to: fileURL)
         }
     }

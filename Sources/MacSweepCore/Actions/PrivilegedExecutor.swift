@@ -7,6 +7,7 @@ public enum PrivilegedError: Error, LocalizedError, Sendable, Equatable {
     case finderAutomationDenied(detail: String)
     case finderOperationFailed(detail: String)
     case commandFailed(detail: String)
+    case completionUnconfirmed
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ public enum PrivilegedError: Error, LocalizedError, Sendable, Equatable {
             return "Finder delete failed: \(detail)"
         case let .commandFailed(detail):
             return detail
+        case .completionUnconfirmed:
+            return "macOS did not confirm completion of the delegated operation."
         }
     }
 }
@@ -61,9 +64,11 @@ public struct PrivilegedExecutor: Sendable {
         }.joined(separator: ", ")
 
         return """
-        tell application "Finder"
-            delete {\(posixItems)}
-        end tell
+        with timeout of 86400 seconds
+            tell application "Finder"
+                delete {\(posixItems)}
+            end tell
+        end timeout
         """
     }
 
@@ -267,14 +272,18 @@ public struct PrivilegedExecutor: Sendable {
         expectedCanonicalParents: [String: String] = [:]
     ) throws {
         guard !urls.isEmpty else { return }
+        if Task.isCancelled { throw PrivilegedError.userCancelled }
         let script = try buildFinderTrashAppleScript(urls: urls, expectedCanonicalParents: expectedCanonicalParents)
         let res = finderAppleScriptRunner?(script)
-            ?? ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-"], stdinData: Data(script.utf8))
+            ?? ProcessRunner.runDelegated(executable: "/usr/bin/osascript", arguments: ["-"], stdinData: Data(script.utf8))
         if res.succeeded { return }
 
         let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if err.contains("(-128)") || err.localizedCaseInsensitiveContains("User canceled") {
+        if res.wasCancelled || err.contains("(-128)") || err.localizedCaseInsensitiveContains("User canceled") {
             throw PrivilegedError.userCancelled
+        }
+        if Self.completionUnconfirmed(res, error: err) {
+            throw PrivilegedError.completionUnconfirmed
         }
         if err.contains("(-1743)") || err.localizedCaseInsensitiveContains("Not authorized to send Apple events") {
             throw PrivilegedError.finderAutomationDenied(detail: err)
@@ -334,21 +343,33 @@ public struct PrivilegedExecutor: Sendable {
     /// Passes the AppleScript via stdin (`/usr/bin/osascript -`) so target paths never leak in `ps` `argv`.
     @discardableResult
     internal func runWithAdministratorPrivileges(shellCommand: String) throws -> ProcessResult {
+        if Task.isCancelled { throw PrivilegedError.userCancelled }
         let res: ProcessResult
         if let adminShellRunner {
             res = adminShellRunner(shellCommand)
         } else {
             let expr = ProcessRunner.appleScriptExpression(shellCommand)
-            let script = "do shell script (\(expr)) with administrator privileges"
-            res = ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-"], stdinData: Data(script.utf8))
+            let script = """
+            with timeout of 86400 seconds
+                do shell script (\(expr)) with administrator privileges
+            end timeout
+            """
+            res = ProcessRunner.runDelegated(executable: "/usr/bin/osascript", arguments: ["-"], stdinData: Data(script.utf8))
         }
         if res.succeeded { return res }
 
         let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if err.contains("(-128)") || err.localizedCaseInsensitiveContains("User canceled") {
+        if res.wasCancelled || err.contains("(-128)") || err.localizedCaseInsensitiveContains("User canceled") {
             throw PrivilegedError.userCancelled
         }
+        if Self.completionUnconfirmed(res, error: err) {
+            throw PrivilegedError.completionUnconfirmed
+        }
         throw PrivilegedError.commandFailed(detail: err.isEmpty ? "Administrator command failed" : err)
+    }
+
+    private static func completionUnconfirmed(_ result: ProcessResult, error: String) -> Bool {
+        result.completionUnconfirmed || result.exitCode == -3 || error.contains("(-1712)") || error.contains("(-609)")
     }
 
     private func validatePaths(

@@ -447,7 +447,8 @@ public struct LargeAndDuplicateScanner: Sendable {
                             cutoffDate: cutoffDate,
                             basis: options.ageBasis
                         ) else { continue }
-                        let pkgSize = UInt64(max(0, DirectorySizer.computeSizeSync(of: childURL)))
+                        let measurement = DirectorySizer.measureSizeSync(of: childURL)
+                        let pkgSize = UInt64(max(0, measurement.bytes))
                         guard pkgSize >= options.minBytes else { continue }
                         let category = Self.classifyLargeFileCategory(for: childURL)
                         if !options.categories.isEmpty && !options.categories.contains(category) {
@@ -458,6 +459,7 @@ public struct LargeAndDuplicateScanner: Sendable {
                             url: childURL,
                             name: entry.name,
                             bytes: pkgSize,
+                            sizeIsPartial: measurement.isTruncated,
                             modificationDate: entry.modDate,
                             accessDate: entry.accDate,
                             category: category,

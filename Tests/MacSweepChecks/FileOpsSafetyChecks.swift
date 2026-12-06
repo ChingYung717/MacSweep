@@ -1018,6 +1018,9 @@ func runFileOpsSafetyChecks(_ runner: CheckRunner) {
         let leafFile = cursor.appendingPathComponent("payload.bin")
         let payload = Data("cross-volume-metadata-payload".utf8)
         try payload.write(to: leafFile)
+        try fm.createSymbolicLink(atPath: cursor.appendingPathComponent("relative-link").path, withDestinationPath: "payload.bin")
+        let rootLink = srcParent.appendingPathComponent("dangling-link")
+        try fm.createSymbolicLink(atPath: rootLink.path, withDestinationPath: "missing-target")
 
         let attrName = "com.macsweep.test.meta"
         let attrVal = Array("preserved-xattr".utf8)
@@ -1046,11 +1049,22 @@ func runFileOpsSafetyChecks(_ runner: CheckRunner) {
             dstDisplayPath: dstParent.appendingPathComponent("DeepTree").path
         )
 
+        let dstRootLink = dstParent.appendingPathComponent(rootLink.lastPathComponent)
+        try FileOperationsEngine.moveAcrossVolumesConfined(
+            srcParentFD: sFD, srcName: rootLink.lastPathComponent,
+            dstParentFD: dFD, dstName: dstRootLink.lastPathComponent,
+            srcDisplayPath: rootLink.path, dstDisplayPath: dstRootLink.path
+        )
+        try runner.expectEqual(try fm.destinationOfSymbolicLink(atPath: dstRootLink.path), "missing-target")
+        var removedLink = stat()
+        try runner.expectEqual(lstat(rootLink.path, &removedLink), -1)
+
         let dstRoot = dstParent.appendingPathComponent("DeepTree")
         var dstLeaf = dstRoot
         for level in 0..<24 {
             dstLeaf = dstLeaf.appendingPathComponent("lvl_\(level)")
         }
+        try runner.expectEqual(try fm.destinationOfSymbolicLink(atPath: dstLeaf.appendingPathComponent("relative-link").path), "payload.bin")
         dstLeaf = dstLeaf.appendingPathComponent("payload.bin")
 
         try runner.expect(!fm.fileExists(atPath: rootTree.path), "Source tree must be removed after cross-volume move")

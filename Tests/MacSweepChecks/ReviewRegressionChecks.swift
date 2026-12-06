@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import MacSweepCore
+@testable import MacSweepCore
 
 /// Regression checks for issues confirmed in the implementation review (F1–F8 + leftover/matcher findings).
 func runReviewRegressionChecks(_ runner: CheckRunner) {
@@ -8,6 +8,61 @@ func runReviewRegressionChecks(_ runner: CheckRunner) {
 
     let shRunner: PrivilegedExecutor.ScriptRunner = { script in
         ProcessRunner.run(executable: "/bin/sh", arguments: ["-c", script])
+    }
+
+    runner.run("ProcessRunner bounds execution, closes inherited pipes, and round-trips large stdin") {
+        let data = Data(repeating: 0x61, count: 256 * 1024)
+        let echoed = ProcessRunner.run(executable: "/bin/cat", arguments: [], stdinData: data, timeout: 5)
+        try runner.expect(echoed.succeeded)
+        try runner.expectEqual(echoed.stdout.utf8.count, data.count)
+        let timed = ProcessRunner.run(executable: "/bin/sleep", arguments: ["2"], timeout: 0.1)
+        try runner.expect(!timed.succeeded && timed.stderr.contains("timed out"))
+        let inherited = ProcessRunner.run(
+            executable: "/bin/sh", arguments: ["-c", "/bin/sleep 2 & printf done"], timeout: 1
+        )
+        try runner.expect(inherited.succeeded)
+        try runner.expectEqual(inherited.stdout, "done")
+    }
+
+    runner.run("Owned process deadlines stop the whole group, and delegated work waits for completion") {
+        let sandbox = try runner.makeTempSandbox(prefix: "process-group")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let marker = sandbox.appendingPathComponent("completion")
+        let delayed = "(/bin/sleep 0.8; printf done > \"$1\") & wait"
+        let timed = ProcessRunner.run(
+            executable: "/bin/sh", arguments: ["-c", delayed, "probe", marker.path], timeout: 0.25
+        )
+        try runner.expect(!timed.succeeded && timed.stderr.contains("timed out"))
+        Thread.sleep(forTimeInterval: 1)
+        try runner.expect(!FileManager.default.fileExists(atPath: marker.path))
+
+        let delegated = ProcessRunner.runDelegated(
+            executable: "/bin/sh", arguments: ["-c", delayed, "probe", marker.path]
+        )
+        try runner.expect(delegated.succeeded)
+        try runner.expectEqual(try String(contentsOf: marker, encoding: .utf8), "done")
+    }
+
+    runner.run("Unconfirmed delegated completion never starts the next removal batch") {
+        let sandbox = try runner.makeTempSandbox(prefix: "delegated-removal")
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let delegated = sandbox.appendingPathComponent("delegated")
+        let local = sandbox.appendingPathComponent("local")
+        try Data("a".utf8).write(to: delegated)
+        try Data("b".utf8).write(to: local)
+        let guardCopy = SafetyGuard(homeDirectory: sandbox, selfBundlePath: nil)
+        let executor = PrivilegedExecutor(
+            safetyGuard: guardCopy,
+            finderAppleScriptRunner: { _ in ProcessResult(exitCode: 1, stdout: "", stderr: "Apple event timed out. (-1712)") }
+        )
+        let result = RemovalEngine(safetyGuard: guardCopy, privilegedExecutor: executor).remove(
+            targets: [RemovalTarget(url: delegated, requiresAdmin: true), RemovalTarget(url: local)],
+            mode: .trash
+        )
+        try runner.expect(result.completionUnconfirmed && !result.isFullSuccess && !result.usedFinderFallbackToAdmin)
+        try runner.expect(result.succeededURLs.isEmpty)
+        try runner.expect(FileManager.default.fileExists(atPath: local.path))
     }
 
     // MARK: F1 — `rm` failure must not be masked by `|| true`
@@ -279,7 +334,7 @@ func runReviewRegressionChecks(_ runner: CheckRunner) {
 
         let old = groups.first { $0.files.contains { $0.url.lastPathComponent == "com.gone.OldEditor" } }
         try runner.expectEqual(old?.confidence, .high)
-        try runner.expectEqual(old?.isChecked, true)
+        try runner.expectEqual(old?.isChecked, false, "App data requires explicit selection even at high confidence")
 
         let sys = groups.first { $0.files.contains { $0.url.lastPathComponent == "com.gone.SysTool" } }
         try runner.expectEqual(sys?.confidence, .medium, "F5: system-scope leftovers are capped at medium")

@@ -445,7 +445,7 @@ runner.register(
     id: "baseline-history-corrupt-refusal",
     tier: 2,
     feature: "BASE-HIST",
-    name: "CleanupHistoryStore refuses append and clear when history JSON is corrupt"
+    name: "CleanupHistoryStore preserves corrupt history until explicit reset and resumes recording"
 ) {
     let sandbox = try E2ESandbox(prefix: "base-hist-corrupt")
     defer { sandbox.cleanup() }
@@ -458,10 +458,16 @@ runner.register(
     try E2ERunner.expect(loaded.isEmpty, "Corrupt history should load empty fallback")
     try E2ERunner.expect(store.isWriteBlockedDueToLoadError, "Write block must be active")
 
-    let dummy = CleanupRecord(actionTitle: "Should Fail", mode: .trash, itemCount: 1, freedBytes: 10, removedPaths: ["/tmp/x"])
-    try E2ERunner.expect(!store.append(dummy), "append must refuse when corrupt")
-    try E2ERunner.expect(!store.clear(), "clear must refuse when corrupt")
-    try E2ERunner.expectEqual(try Data(contentsOf: corruptURL), originalData, "Original corrupt bytes must remain untouched")
+    let record = CleanupRecord(actionTitle: "Cleanup", mode: .trash, itemCount: 1, freedBytes: 10, removedPaths: ["/tmp/x"])
+    try E2ERunner.expect(store.canResetUnreadableHistory, "Corrupt history should be eligible for explicit reset")
+    try E2ERunner.expect(!store.append(record), "append must refuse when corrupt")
+    try E2ERunner.expectEqual(try Data(contentsOf: corruptURL), originalData, "Original corrupt bytes must remain untouched until reset")
+
+    try E2ERunner.expect(store.clear(), "Explicit reset should replace corrupt regular history")
+    try E2ERunner.expect(!store.isWriteBlockedDueToLoadError && !store.canResetUnreadableHistory)
+    try E2ERunner.expect(store.load().isEmpty)
+    try E2ERunner.expect(store.append(record), "History should accept new records after reset")
+    try E2ERunner.expectEqual(store.load().map(\.id), [record.id])
 }
 
 runner.register(

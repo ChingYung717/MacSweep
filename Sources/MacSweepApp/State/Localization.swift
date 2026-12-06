@@ -198,8 +198,15 @@ public struct L10n {
     var pathMissingOnDisk: String { t("路径当前不存在", "Not found on disk") }
     var preferencesSaveFailedWarning: String {
         t(
-            "设置已在当前会话生效，但未能写入偏好设置文件（可能因配置文件损坏或只读），重启后将不会保留。",
-            "Updated for this session, but failed to save preferences (file may be corrupted or read-only); changes will not persist after restart."
+            "无法保存设置。请检查偏好设置文件及其权限。",
+            "Could not save settings. Check the preferences file and its permissions."
+        )
+    }
+
+    var preferencesLoadFailedWarning: String {
+        t(
+            "无法读取保护名单。设置已锁定，清理、移动文件和更改启动项或扩展已暂停。请恢复 preferences.json 后重新打开 MacSweep。",
+            "The Skip List could not be loaded. Settings are locked and cleanup, file moves, and changes to startup items or extensions are paused. Restore preferences.json and reopen MacSweep."
         )
     }
 
@@ -259,11 +266,12 @@ public struct L10n {
     }
 
     @MainActor
-    func selectedSummary(count: Int, bytes: Int64) -> String {
+    func selectedSummary(count: Int, bytes: Int64, sizeIsPartial: Bool = false) -> String {
+        let size = (sizeIsPartial ? "≥ " : "") + ByteFormatter.format(bytes)
         if isChinese {
-            return "已选 \(count) 项 · \(ByteFormatter.format(bytes))"
+            return "已选 \(count) 项 · \(size)"
         } else {
-            return "\(count) selected · \(ByteFormatter.format(bytes))"
+            return "\(count) selected · \(size)"
         }
     }
 

@@ -20,6 +20,7 @@ public struct JunkEntry: Identifiable, Hashable, Sendable {
     public let category: JunkCategory
     public let subgroup: String?
     public let bytes: UInt64
+    public let sizeIsPartial: Bool
     public let isDirectory: Bool
     public var isSelected: Bool
     public let requiresAdmin: Bool
@@ -43,6 +44,7 @@ public struct JunkEntry: Identifiable, Hashable, Sendable {
         category: JunkCategory,
         subgroup: String? = nil,
         bytes: UInt64,
+        sizeIsPartial: Bool = false,
         isDirectory: Bool,
         isSelected: Bool,
         requiresAdmin: Bool = false,
@@ -63,6 +65,7 @@ public struct JunkEntry: Identifiable, Hashable, Sendable {
         self.category = category
         self.subgroup = subgroup
         self.bytes = bytes
+        self.sizeIsPartial = sizeIsPartial
         self.isDirectory = isDirectory
         self.isProtected = isProtected
         self.isUserImmutable = isUserImmutable
@@ -94,6 +97,10 @@ public struct JunkCategoryItem: Identifiable, Hashable, Sendable {
         entries
             .filter { $0.isSelected && !$0.isProtected && !$0.isRunningAppBlocked }
             .reduce(into: UInt64(0)) { $0 &+= $1.bytes }
+    }
+
+    public var selectedSizeIsPartial: Bool {
+        entries.contains { $0.isSelected && !$0.isProtected && !$0.isRunningAppBlocked && $0.sizeIsPartial }
     }
 
     public var selectedCount: Int {
@@ -225,6 +232,7 @@ public struct LargeFileItem: Identifiable, Hashable, Sendable {
     public let url: URL
     public let name: String
     public let bytes: UInt64
+    public let sizeIsPartial: Bool
     public let modificationDate: Date?
     public let accessDate: Date?
     public let category: LargeFileCategory
@@ -245,6 +253,7 @@ public struct LargeFileItem: Identifiable, Hashable, Sendable {
         url: URL,
         name: String? = nil,
         bytes: UInt64,
+        sizeIsPartial: Bool = false,
         modificationDate: Date?,
         accessDate: Date?,
         category: LargeFileCategory,
@@ -262,6 +271,7 @@ public struct LargeFileItem: Identifiable, Hashable, Sendable {
         self.url = std
         self.name = name ?? std.lastPathComponent
         self.bytes = bytes
+        self.sizeIsPartial = sizeIsPartial
         self.modificationDate = modificationDate
         self.accessDate = accessDate
         self.category = category

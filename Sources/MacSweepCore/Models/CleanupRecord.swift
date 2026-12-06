@@ -1,6 +1,8 @@
 import Foundation
 
 public struct CleanupRecord: Identifiable, Codable, Sendable, Hashable {
+    public static let maxRecordedPaths = 256
+
     public let id: UUID
     public let date: Date
     public let actionTitle: String
@@ -33,7 +35,11 @@ public final class CleanupHistoryStore: @unchecked Sendable {
 
     private let fileURL: URL
     private let lock = NSLock()
-    private var hasWriteBlock: Bool = false
+    private enum ExistingHistory: Equatable {
+        case readable, oversized, corrupt, unavailable
+    }
+
+    private var existingHistory: ExistingHistory = .readable
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
@@ -46,15 +52,17 @@ public final class CleanupHistoryStore: @unchecked Sendable {
     }
 
     public var isWriteBlockedDueToLoadError: Bool {
-        lock.withLock { hasWriteBlock }
+        lock.withLock { existingHistory != .readable }
+    }
+
+    public var canResetUnreadableHistory: Bool {
+        lock.withLock { existingHistory == .oversized || existingHistory == .corrupt }
     }
 
     public func load() -> [CleanupRecord] {
         lock.withLock {
-            let (records, canOverwrite) = loadDetailedUnlocked()
-            if !canOverwrite {
-                hasWriteBlock = true
-            }
+            let (records, status) = loadDetailedUnlocked()
+            existingHistory = status
             return records
         }
     }
@@ -62,55 +70,70 @@ public final class CleanupHistoryStore: @unchecked Sendable {
     @discardableResult
     public func append(_ record: CleanupRecord) -> Bool {
         lock.withLock {
-            guard !hasWriteBlock else { return false }
-            var (existing, canOverwrite) = loadDetailedUnlocked()
-            guard canOverwrite else {
-                hasWriteBlock = true
-                return false
+            let (existing, status) = loadDetailedUnlocked()
+            existingHistory = status
+            guard status == .readable else { return false }
+            var pathBytes = 0
+            let paths = record.removedPaths.prefix(CleanupRecord.maxRecordedPaths).prefix { path in
+                pathBytes += path.utf8.count
+                return pathBytes <= 64 * 1024
             }
-            existing.insert(record, at: 0)
-            if existing.count > 100 {
-                existing = Array(existing.prefix(100))
-            }
-            return saveUnlocked(existing)
+            let bounded = CleanupRecord(
+                id: record.id,
+                date: record.date,
+                actionTitle: String(record.actionTitle.unicodeScalars.prefix(4_096)),
+                mode: record.mode,
+                itemCount: record.itemCount,
+                freedBytes: record.freedBytes,
+                removedPaths: Array(paths)
+            )
+            return saveUnlocked([bounded] + existing.prefix(99))
         }
     }
 
     @discardableResult
     public func clear() -> Bool {
         lock.withLock {
-            guard !hasWriteBlock else { return false }
-            let (_, canOverwrite) = loadDetailedUnlocked()
-            guard canOverwrite else {
-                hasWriteBlock = true
-                return false
-            }
-            return saveUnlocked([])
+            let (_, status) = loadDetailedUnlocked()
+            existingHistory = status
+            guard status != .unavailable, saveUnlocked([]) else { return false }
+            existingHistory = .readable
+            return true
         }
     }
 
-    private func loadDetailedUnlocked() -> (records: [CleanupRecord], canOverwrite: Bool) {
+    private func loadDetailedUnlocked() -> (records: [CleanupRecord], status: ExistingHistory) {
         switch SafeFileReader.readBoundedRegularFileDetailed(at: fileURL, maxBytes: Self.maxBytes) {
         case .notFound:
-            return ([], true)
+            return ([], .readable)
         case let .success(data):
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let decoded = try? decoder.decode([CleanupRecord].self, from: data) {
-                return (decoded, true)
+                return (decoded, .readable)
             }
-            return ([], false)
-        case .oversized, .notRegularFile, .readError:
-            return ([], false)
+            return ([], .corrupt)
+        case .oversized:
+            return ([], .oversized)
+        case .notRegularFile, .readError:
+            return ([], .unavailable)
         }
     }
 
     @discardableResult
     private func saveUnlocked(_ records: [CleanupRecord]) -> Bool {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(records) else { return false }
+
+        var data = Data([0x5B]) // [
+        for record in records {
+            guard let encoded = try? encoder.encode(record) else { return false }
+            guard data.count + encoded.count + 2 <= Self.maxBytes else { break }
+            if data.count > 1 { data.append(0x2C) } // ,
+            data.append(encoded)
+        }
+        data.append(0x5D) // ]
         return SafeFileReader.writePrivateAtomically(data, to: fileURL)
     }
 }

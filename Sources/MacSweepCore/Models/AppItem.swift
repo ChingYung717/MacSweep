@@ -53,6 +53,7 @@ public struct AppItem: Identifiable, Hashable, Sendable {
     public let lastUsedDate: Date?
     public let modifiedDate: Date?
     public var bundleSize: Int64?
+    public var bundleSizeIsPartial = false
     public var bundleFileCount: Int?
     public var bundleFolderCount: Int?
     public var serviceFiles: [ServiceFile]
@@ -142,6 +143,10 @@ public struct AppItem: Identifiable, Hashable, Sendable {
         serviceFiles.reduce(0) { $0 + ($1.size ?? 0) }
     }
 
+    public var totalSizeIsPartial: Bool {
+        bundleSizeIsPartial || serviceFiles.contains(where: \.sizeIsPartial)
+    }
+
     public var totalSize: Int64? {
         guard let bundleSize else { return nil }
         return bundleSize + serviceFilesSize
@@ -188,6 +193,14 @@ public struct AppItem: Identifiable, Hashable, Sendable {
 
     public var sizeBucket: AppSizeBucket {
         AppSizeBucket.bucket(for: totalSize)
+    }
+
+    public var canRemoveServiceFiles: Bool {
+        canUninstall && !sharesBundleIDWithOtherApp
+    }
+
+    public var selectedServiceFiles: [ServiceFile] {
+        canRemoveServiceFiles ? serviceFiles.filter(\.isSelected) : []
     }
 
     public var canUninstall: Bool {

@@ -326,6 +326,11 @@ public final class AppState: ObservableObject {
 
     // Preferences & Permissions
     @Published public var preferences: SweepPreferences
+    @Published private(set) var preferencesUnavailable = false
+    @Published private(set) var historyUnavailable = false
+    @Published private(set) var canResetUnreadableHistory = false
+    @Published private(set) var historyClearFailed = false
+    private var savedPreferences: SweepPreferences?
     @Published public var cleanupHistory: [CleanupRecord] = []
     @Published public var hasFullDiskAccess: Bool = false
     @Published public var isExpertMode: Bool = true
@@ -384,6 +389,8 @@ public final class AppState: ObservableObject {
     @Published public var appActionMode: AppActionMode = .uninstall
     @Published public var includeAppBundleInRemoval: Bool = true
     @Published public var isPerformingRemoval: Bool = false
+    @Published private(set) var isCancellingRemoval = false
+    private var removalTask: Task<Void, Never>?
 
     // Tab 2: Startup
     @Published public var startupItems: [StartupItem] = []
@@ -414,6 +421,9 @@ public final class AppState: ObservableObject {
     public let cleanupCenterStore = CleanupCenterStore()
 
     private var scanGeneration: Int = 0
+    private var startupScanGeneration = 0
+    private var leftoverScanGeneration = 0
+    private var extensionScanGeneration = 0
     private var sizeTask: Task<Void, Never>?
 
     public var l10n: L10n {
@@ -429,7 +439,9 @@ public final class AppState: ObservableObject {
             homeDirectory: homeDirectoryURL,
             selfBundlePath: isDemoMode ? "/Applications/MacSweep.app" : Bundle.main.bundlePath,
             protectedPaths: preferences.protectedPaths,
-            protectedBundleIDs: preferences.protectedBundleIDs
+            protectedBundleIDs: preferences.protectedBundleIDs,
+            userProtectionUnavailable: preferencesUnavailable,
+            inspectAppBundleMetadata: !isDemoMode
         )
     }
 
@@ -465,7 +477,9 @@ public final class AppState: ObservableObject {
             self.historyStore = hs
             let loaded = ps.load()
             self.preferences = loaded
-            self.cleanupHistory = hs.load()
+            self.savedPreferences = loaded
+            self.preferencesUnavailable = ps.isWriteBlockedDueToLoadError
+            self.reloadHistory()
             self.hasFullDiskAccess = PermissionChecker.checkFullDiskAccess().hasFullDiskAccess
             self.fileManagerStore.attach(to: self)
             self.cleanupCenterStore.attach(to: self)
@@ -546,6 +560,12 @@ public final class AppState: ObservableObject {
             return true
         }
         let saved = prefsStore?.save(preferences) ?? false
+        preferencesUnavailable = prefsStore?.isWriteBlockedDueToLoadError ?? false
+        if saved {
+            savedPreferences = preferences
+        } else if preferencesUnavailable, let savedPreferences {
+            preferences = savedPreferences
+        }
         refreshAppProtectionFlags()
         fileManagerStore.refreshProtectionFlags(using: safetyGuard)
         cleanupCenterStore.refreshProtectionFlags(using: safetyGuard)
@@ -603,8 +623,21 @@ public final class AppState: ObservableObject {
             cleanupHistory = []
             return
         }
-        historyStore?.clear()
-        cleanupHistory = []
+        guard let historyStore else { return }
+        historyClearFailed = !historyStore.clear()
+        if !historyClearFailed {
+            reloadHistory()
+        } else {
+            historyUnavailable = historyStore.isWriteBlockedDueToLoadError
+            canResetUnreadableHistory = historyStore.canResetUnreadableHistory
+        }
+    }
+
+    private func reloadHistory() {
+        guard let historyStore else { return }
+        cleanupHistory = historyStore.load()
+        historyUnavailable = historyStore.isWriteBlockedDueToLoadError
+        canResetUnreadableHistory = historyStore.canResetUnreadableHistory
     }
 
     // MARK: - Applications Scanning
@@ -683,7 +716,8 @@ public final class AppState: ObservableObject {
                     allInstalledBundleIDs: installedIDs,
                     otherInstalledAppGroups: otherGroups
                 )
-                if (bundleIDCounts[lowerID] ?? 0) > 1 || hasOtherSystemCopy {
+                if (bundleIDCounts[lowerID] ?? 0) > 1 || hasOtherSystemCopy
+                    || AppScanner.hasOtherRegisteredCopy(bundleID: found[i].bundleID, at: found[i].url) {
                     found[i].sharesBundleIDWithOtherApp = true
                     found[i].isRunning = !AppScanner.runningProcesses(
                         matchingBundleIDs: [],
@@ -709,6 +743,7 @@ public final class AppState: ObservableObject {
         self.allInstalledAppPaths = installedPaths
         self.allInstalledGroupOwners = allGroupOwners
         self.apps = scannedApps
+        self.refreshAppProtectionFlags()
         self.isScanningApps = false
 
         if let sel = selectedAppID, !apps.contains(where: { $0.id == sel }) {
@@ -747,17 +782,22 @@ public final class AppState: ObservableObject {
                         let bundleKey = self.apps[idx].url.standardizedFileURL.path
                         if let bundleMeas = sizedMap[bundleKey] {
                             self.apps[idx].bundleSize = bundleMeas.bytes
+                            self.apps[idx].bundleSizeIsPartial = bundleMeas.isTruncated
                             self.apps[idx].bundleFileCount = bundleMeas.fileCount
                             self.apps[idx].bundleFolderCount = bundleMeas.folderCount
                         } else {
                             self.apps[idx].bundleSize = 0
+                            self.apps[idx].bundleSizeIsPartial = true
                         }
                         for sfIdx in self.apps[idx].serviceFiles.indices {
                             let sfKey = self.apps[idx].serviceFiles[sfIdx].url.standardizedFileURL.path
                             if let meas = sizedMap[sfKey] {
                                 self.apps[idx].serviceFiles[sfIdx].size = meas.bytes
+                                self.apps[idx].serviceFiles[sfIdx].sizeIsPartial = meas.isTruncated
                                 self.apps[idx].serviceFiles[sfIdx].fileCount = meas.fileCount
                                 self.apps[idx].serviceFiles[sfIdx].folderCount = meas.folderCount
+                            } else if self.apps[idx].serviceFiles[sfIdx].size == nil {
+                                self.apps[idx].serviceFiles[sfIdx].sizeIsPartial = true
                             }
                         }
                     }
@@ -823,10 +863,12 @@ public final class AppState: ObservableObject {
                 let key = sizedFiles[i].url.standardizedFileURL.path
                 if let meas = measMap[key] {
                     sizedFiles[i].size = meas.bytes
+                    sizedFiles[i].sizeIsPartial = meas.isTruncated
                     sizedFiles[i].fileCount = meas.fileCount
                     sizedFiles[i].folderCount = meas.folderCount
                 } else {
                     sizedFiles[i].size = 0
+                    sizedFiles[i].sizeIsPartial = true
                 }
                 if shared { sizedFiles[i].isSelected = false }
             }
@@ -855,11 +897,11 @@ public final class AppState: ObservableObject {
                 )
                 var merged = immutableSized
                 for i in merged.indices {
-                    if let prev = existingSelection[merged[i].id] {
-                        merged[i].isSelected = prev
-                    }
+                    merged[i].isSelected = self.apps[liveIdx].canRemoveServiceFiles
+                        && (existingSelection[merged[i].id] ?? merged[i].isSelected)
                 }
                 self.apps[liveIdx].bundleSize = bundleSize
+                self.apps[liveIdx].bundleSizeIsPartial = bundleMeas?.isTruncated ?? (targetApp.bundleSizeIsPartial || targetApp.bundleSize == nil)
                 self.apps[liveIdx].bundleFileCount = bundleFileCount
                 self.apps[liveIdx].bundleFolderCount = bundleFolderCount
                 if let assessedStatus {
@@ -867,7 +909,7 @@ public final class AppState: ObservableObject {
                 }
                 self.apps[liveIdx].hasAssessedNotarization = true
                 self.apps[liveIdx].serviceFiles = merged
-                self.apps[liveIdx].matchedPackageIDs = pkgIDs
+                self.apps[liveIdx].matchedPackageIDs = self.apps[liveIdx].canRemoveServiceFiles ? pkgIDs : []
                 self.apps[liveIdx].hasEnrichedPackages = true
                 self.apps[liveIdx].isRunning = isRunningNow
             }
@@ -957,6 +999,7 @@ public final class AppState: ObservableObject {
                 Self.normalizedPathKey($0) != stdPathNorm
             }
             let shared = sharedWithScanned || sharedWithSystemOrUtilities
+                || AppScanner.hasOtherRegisteredCopy(bundleID: inspected.bundleID, at: inspected.url)
             let matcher = ServiceFileMatcher(safetyGuard: guardCopy)
             let matched = matcher.matchWithPackages(
                 app: inspected,
@@ -973,10 +1016,12 @@ public final class AppState: ObservableObject {
 
             if let bundleMeas = measMap[inspected.url.standardizedFileURL.path] {
                 inspected.bundleSize = bundleMeas.bytes
+                inspected.bundleSizeIsPartial = bundleMeas.isTruncated
                 inspected.bundleFileCount = bundleMeas.fileCount
                 inspected.bundleFolderCount = bundleMeas.folderCount
             } else {
                 inspected.bundleSize = 0
+                inspected.bundleSizeIsPartial = true
             }
             if let assessedStatus = AppScanner.assessGatekeeperStatus(at: inspected.url) {
                 inspected.verificationStatus = assessedStatus
@@ -993,10 +1038,12 @@ public final class AppState: ObservableObject {
                 var copy = sf
                 if let meas = measMap[sf.url.standardizedFileURL.path] {
                     copy.size = meas.bytes
+                    copy.sizeIsPartial = meas.isTruncated
                     copy.fileCount = meas.fileCount
                     copy.folderCount = meas.folderCount
                 } else {
                     copy.size = 0
+                    copy.sizeIsPartial = true
                 }
                 if shared { copy.isSelected = false }
                 return copy
@@ -1008,7 +1055,9 @@ public final class AppState: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.selectedAppID = nil
-                self.droppedApp = finalInspected
+                var currentApp = finalInspected
+                currentApp.isProtected = self.safetyGuard.isUserProtected(bundleID: currentApp.bundleID, url: currentApp.url)
+                self.droppedApp = currentApp
                 self.appActionMode = .uninstall
                 self.includeAppBundleInRemoval = true
             }
@@ -1082,9 +1131,9 @@ public final class AppState: ObservableObject {
         includeAppBundleInRemoval = (mode == .uninstall)
     }
 
-    func toggleServiceFile(appID: String, fileID: String) {
+    package func toggleServiceFile(appID: String, fileID: String) {
         if var dropped = droppedApp, dropped.id == appID {
-            guard dropped.canUninstall else { return }
+            guard dropped.canRemoveServiceFiles else { return }
             if let sfIdx = dropped.serviceFiles.firstIndex(where: { $0.id == fileID }) {
                 dropped.serviceFiles[sfIdx].isSelected.toggle()
                 droppedApp = dropped
@@ -1092,23 +1141,23 @@ public final class AppState: ObservableObject {
             return
         }
         guard let appIdx = apps.firstIndex(where: { $0.id == appID }),
-              apps[appIdx].canUninstall,
+              apps[appIdx].canRemoveServiceFiles,
               let sfIdx = apps[appIdx].serviceFiles.firstIndex(where: { $0.id == fileID }) else {
             return
         }
         apps[appIdx].serviceFiles[sfIdx].isSelected.toggle()
     }
 
-    func toggleServiceCategory(appID: String, category: ServiceFileCategory, selected: Bool) {
+    package func toggleServiceCategory(appID: String, category: ServiceFileCategory, selected: Bool) {
         if var dropped = droppedApp, dropped.id == appID {
-            guard dropped.canUninstall else { return }
+            guard dropped.canRemoveServiceFiles else { return }
             for i in dropped.serviceFiles.indices where dropped.serviceFiles[i].category == category {
                 dropped.serviceFiles[i].isSelected = selected
             }
             droppedApp = dropped
             return
         }
-        guard let appIdx = apps.firstIndex(where: { $0.id == appID }), apps[appIdx].canUninstall else { return }
+        guard let appIdx = apps.firstIndex(where: { $0.id == appID }), apps[appIdx].canRemoveServiceFiles else { return }
         for i in apps[appIdx].serviceFiles.indices where apps[appIdx].serviceFiles[i].category == category {
             apps[appIdx].serviceFiles[i].isSelected = selected
         }
@@ -1253,7 +1302,13 @@ public final class AppState: ObservableObject {
 
     // MARK: - Removal Preparation & Execution
 
-    func prepareRemovalForCurrentApps() {
+    private func showRemovalBlocked(_ message: String) {
+        banner = OperationBanner(
+            isError: true, message: message, showAppManagementLink: false, showFDALink: false
+        )
+    }
+
+    package func prepareRemovalForCurrentApps() {
         var targets: [RemovalTarget] = []
         var seenPaths = Set<String>()
         var pkgIDs: [String] = []
@@ -1285,7 +1340,7 @@ public final class AppState: ObservableObject {
                     requiresAdmin: app.requiresAdmin,
                     expectedCanonicalParent: app.expectedCanonicalParent
                 ))
-                for sf in app.serviceFiles where sf.isSelected {
+                for sf in app.selectedServiceFiles {
                     appendTarget(RemovalTarget(
                         url: sf.url,
                         estimatedSize: sf.size ?? 0,
@@ -1293,7 +1348,7 @@ public final class AppState: ObservableObject {
                         expectedCanonicalParent: sf.expectedCanonicalParent
                     ))
                 }
-                pkgIDs.append(contentsOf: app.matchedPackageIDs)
+                if app.canRemoveServiceFiles { pkgIDs.append(contentsOf: app.matchedPackageIDs) }
             }
             guard !targets.isEmpty else { return }
             let guardCopy = safetyGuard
@@ -1348,10 +1403,10 @@ public final class AppState: ObservableObject {
                 requiresAdmin: app.requiresAdmin,
                 expectedCanonicalParent: app.expectedCanonicalParent
             ))
-            pkgIDs = app.matchedPackageIDs
+            if app.canRemoveServiceFiles { pkgIDs = app.matchedPackageIDs }
         }
 
-        for sf in app.serviceFiles where sf.isSelected {
+        for sf in app.selectedServiceFiles {
             appendTarget(RemovalTarget(
                 url: sf.url,
                 estimatedSize: sf.size ?? 0,
@@ -1401,17 +1456,47 @@ public final class AppState: ObservableObject {
         )
     }
 
+    func startPendingRemoval(mode: RemovalMode) {
+        guard removalTask == nil, pendingConfirmation != nil else { return }
+        removalTask = Task { [weak self] in
+            guard let self else { return }
+            await self.executePendingConfirmation(mode: mode)
+            self.removalTask = nil
+            self.isCancellingRemoval = false
+        }
+    }
+
+    func cancelRemoval() {
+        guard let removalTask else { return }
+        isCancellingRemoval = true
+        removalTask.cancel()
+    }
+
+    private func runRemovalWork<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        let task = Task.detached(priority: .userInitiated, operation: work)
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     public func executePendingConfirmation(mode: RemovalMode) async {
-        guard let conf = pendingConfirmation else { return }
+        guard let conf = pendingConfirmation, !isPerformingRemoval else { return }
         pendingConfirmation = nil
+        guard !preferencesUnavailable else {
+            showRemovalBlocked(l10n.preferencesLoadFailedWarning)
+            return
+        }
         isPerformingRemoval = true
+        defer { isPerformingRemoval = false }
+        guard !Task.isCancelled else { return }
 
         let trashDir = URL(fileURLWithPath: safetyGuard.homeDirectoryPath).appendingPathComponent(".Trash")
 
         if isDemoMode {
             let allowedTargets = conf.targets.filter { !isURLProtectedByGuardOrDemo($0.url) }
             guard !allowedTargets.isEmpty else {
-                isPerformingRemoval = false
                 banner = OperationBanner(
                     isError: true,
                     message: l10n.fileOperationBlockedTitle,
@@ -1460,7 +1545,6 @@ public final class AppState: ObservableObject {
                 cleanupHistory = Array(cleanupHistory.prefix(100))
             }
             applyIncrementalRemoval(removedPaths: Set(removedPaths), forgottenPackageIDs: conf.packageIDsToForget)
-            isPerformingRemoval = false
             let freed = ByteFormatter.format(freedBytes)
             let msg = l10n.isChinese
                 ? "演示模式：已移除 \(removedPaths.count) 个项目，释放 \(freed)"
@@ -1474,6 +1558,56 @@ public final class AppState: ObservableObject {
             return
         }
 
+        if conf.sourceTab == .applications {
+            let knownApps = apps + (droppedApp.map { [$0] } ?? [])
+            let targetPaths = Set(conf.targets.map { $0.url.standardizedFileURL.path })
+            let affected = Set(conf.affectedAppIDs)
+            let requestedReceipts = Set(conf.packageIDsToForget)
+            if knownApps.contains(where: { app in
+                guard affected.contains(app.id) else { return false }
+                let targetsServiceData = app.serviceFiles.contains { targetPaths.contains($0.url.standardizedFileURL.path) }
+                    || !requestedReceipts.isDisjoint(with: app.matchedPackageIDs)
+                return app.isProtected || (targetsServiceData
+                    && (app.sharesBundleIDWithOtherApp || AppScanner.hasOtherRegisteredCopy(bundleID: app.bundleID, at: app.url)))
+            }) {
+                showRemovalBlocked(l10n.t("应用的保护状态已变化，请刷新后重试。", "App protection has changed. Refresh and try again."))
+                return
+            }
+        }
+
+        if conf.sourceTab == .leftovers {
+            let runningInventory = InstalledAppInventory.build(searchRoots: [], includeRunningApps: true)
+            let hasActiveOwner = conf.targets.contains { target in
+                let url = target.url
+                let parentDir = url.deletingLastPathComponent().lastPathComponent
+                let category: ServiceFileCategory = parentDir == "LaunchAgents"
+                    ? .launchAgents
+                    : (parentDir == "LaunchDaemons" ? .launchDaemons : .applicationSupport)
+                let launchMeta = (category == .launchAgents || category == .launchDaemons)
+                    ? LibraryIndex.parseLaunchPlistMetadata(at: url)
+                    : nil
+                return runningInventory.matches(LibraryEntry(
+                    url: url,
+                    category: category,
+                    isSystemScope: false,
+                    launchLabel: launchMeta?.label,
+                    launchProgramPaths: launchMeta?.programs ?? [],
+                    associatedBundleIDs: launchMeta?.associatedBundleIDs ?? [],
+                    expectedCanonicalParent: target.expectedCanonicalParent
+                ))
+            }
+            if hasActiveOwner {
+                showRemovalBlocked(l10n.t("所选残留仍有应用在使用。请刷新扫描结果。", "A running app owns a selected leftover. Refresh the scan."))
+                return
+            }
+        }
+
+        if conf.sourceTab == .junkCleaner,
+           JunkCacheScanner.runningAppUsingCacheOrLog(in: conf.targets.map(\.url), homeDirectory: homeDirectoryURL) != nil {
+            showRemovalBlocked(l10n.t("所选缓存或日志仍有应用在使用，请先退出相关应用。", "A running app owns a selected cache or log. Quit the app and try again."))
+            return
+        }
+
         // 0. TOCTOU guard for browsers (Chromium & Firefox extensions or browser caches): abort if browser launched while sheet was open.
         if !conf.browserBundleIDsToRequireClosed.isEmpty {
             let liveBrowsers = AppScanner.runningProcesses(
@@ -1481,7 +1615,6 @@ public final class AppState: ObservableObject {
                 bundleURLs: []
             )
             if !liveBrowsers.isEmpty {
-                isPerformingRemoval = false
                 let names = liveBrowsers.map(\.name).joined(separator: ", ")
                 let msg = conf.sourceTab == .junkCleaner
                     ? l10n.t(
@@ -1517,7 +1650,6 @@ public final class AppState: ObservableObject {
                     forceAfterTimeout: false
                 )
                 if !stillRunning.isEmpty {
-                    isPerformingRemoval = false
                     banner = OperationBanner(
                         isError: true,
                         message: l10n.t(
@@ -1532,6 +1664,11 @@ public final class AppState: ObservableObject {
                     return
                 }
             }
+        }
+
+        guard !Task.isCancelled else {
+            showRemovalBlocked(l10n.t("已取消清理。", "Cleanup cancelled."))
+            return
         }
 
         let guardCopy = safetyGuard
@@ -1550,12 +1687,15 @@ public final class AppState: ObservableObject {
         var unloadErrorMessage: String?
 
         if !launchTargets.isEmpty {
-            let unload = await Task.detached(priority: .userInitiated) {
+            let unload = await runRemovalWork {
                 StartupController(privilegedExecutor: PrivilegedExecutor(safetyGuard: guardCopy))
                     .unloadBeforeRemoval(launchTargets)
-            }.value
+            }
+            if unload.completionUnconfirmed {
+                showRemovalBlocked(l10n.t("macOS 未确认服务卸载已完成。清理已暂停，请检查系统状态后再试。", "macOS could not confirm that the services stopped. Cleanup was paused. Check the system state before retrying."))
+                return
+            }
             if unload.cancelledByUser {
-                isPerformingRemoval = false
                 banner = OperationBanner(
                     isError: false,
                     message: l10n.t("已取消管理员授权，未删除任何文件。", "Administrator authorization cancelled. Nothing was removed."),
@@ -1570,10 +1710,10 @@ public final class AppState: ObservableObject {
         }
 
         // F1 + F2 interaction: NEVER forget pkg receipts if any launchd service failed to unload and stayed on disk.
-        let safePkgIDs = stillLoadedPlists.isEmpty ? conf.packageIDsToForget : []
+        let safePkgIDs = mode == .permanent && stillLoadedPlists.isEmpty ? conf.packageIDsToForget : []
         let removalTargets = targetsToRemove
         let trashTitle = l10n.isChinese ? "\(conf.title)（清空废纸篓）" : "\(conf.title) (Empty Trash)"
-        let report = await Task.detached(priority: .userInitiated) {
+        let report = await runRemovalWork {
             let engine = RemovalEngine(safetyGuard: guardCopy, historyStore: histStore)
             let trashTargets = removalTargets.filter { RemovalEngine.isInsideDirectory($0.url, directory: trashDir) }
             let nonTrashTargets = removalTargets.filter { !RemovalEngine.isInsideDirectory($0.url, directory: trashDir) }
@@ -1585,7 +1725,7 @@ public final class AppState: ObservableObject {
                     actionTitle: conf.title,
                     packageIDsToForget: []
                 )
-                if nonTrashReport.cancelledByUser {
+                if nonTrashReport.cancelledByUser || nonTrashReport.completionUnconfirmed {
                     return nonTrashReport
                 }
                 let trashReport = engine.remove(
@@ -1601,7 +1741,8 @@ public final class AppState: ObservableObject {
                     freedBytes: nonTrashReport.freedBytes + trashReport.freedBytes,
                     needsAppManagementPermission: nonTrashReport.needsAppManagementPermission || trashReport.needsAppManagementPermission,
                     usedFinderFallbackToAdmin: nonTrashReport.usedFinderFallbackToAdmin || trashReport.usedFinderFallbackToAdmin,
-                    cancelledByUser: nonTrashReport.cancelledByUser || trashReport.cancelledByUser
+                    cancelledByUser: nonTrashReport.cancelledByUser || trashReport.cancelledByUser,
+                    completionUnconfirmed: trashReport.completionUnconfirmed
                 )
             }
 
@@ -1612,24 +1753,31 @@ public final class AppState: ObservableObject {
                 actionTitle: conf.title,
                 packageIDsToForget: safePkgIDs
             )
-        }.value
+        }
 
-        isPerformingRemoval = false
-        cleanupHistory = histStore.load()
+        reloadHistory()
 
         // Always sync UI for any paths that were actually removed (even if user cancelled partway).
         let removedSet = Set(report.succeededURLs.map { $0.standardizedFileURL.path })
         if !removedSet.isEmpty {
-            let forgottenPkgs = (mode == .permanent && report.isFullSuccess) ? safePkgIDs : []
+            let forgottenPkgs = (mode == .permanent && report.isFullSuccess && report.warnings.isEmpty) ? safePkgIDs : []
             applyIncrementalRemoval(removedPaths: removedSet, forgottenPackageIDs: forgottenPkgs)
+        }
+
+        if report.completionUnconfirmed {
+            showRemovalBlocked(l10n.t(
+                "macOS 未确认本次操作已经结束。确认已移除 \(removedSet.count) 项，请核对磁盘状态后再试。",
+                "macOS did not confirm completion. \(removedSet.count) removals were confirmed. Check the disk before retrying."
+            ))
+            return
         }
 
         if report.cancelledByUser {
             banner = OperationBanner(
                 isError: false,
-                message: removedSet.isEmpty
-                    ? l10n.t("已取消管理员授权，未删除任何文件。", "Administrator authorization cancelled. Nothing was removed.")
-                    : l10n.t("已取消管理员授权，受保护项未删除。", "Administrator authorization cancelled; protected items were not removed."),
+                message: Task.isCancelled
+                    ? l10n.t("已请求取消清理。确认已移除 \(removedSet.count) 项。", "Cleanup cancellation requested. Confirmed \(removedSet.count) items removed.")
+                    : l10n.t("已取消管理员授权。确认已移除 \(removedSet.count) 项。", "Administrator authorization cancelled. Confirmed \(removedSet.count) items removed."),
                 showAppManagementLink: false,
                 showFDALink: false
             )
@@ -1644,11 +1792,11 @@ public final class AppState: ObservableObject {
                 allowApple: conf.resetAllowApple
             )
             if !removedPrefDomains.isEmpty {
-                await Task.detached(priority: .utility) {
-                    for domain in removedPrefDomains {
+                await runRemovalWork {
+                    for domain in removedPrefDomains where !Task.isCancelled {
                         _ = ProcessRunner.run(executable: "/usr/bin/defaults", arguments: ["delete", domain])
                     }
-                }.value
+                }
             }
         }
 
@@ -1835,6 +1983,7 @@ public final class AppState: ObservableObject {
                 Self.normalizedPathKey($0) != appPathNorm
             }
             apps[i].sharesBundleIDWithOtherApp = (bundleCounts[lowerID] ?? 0) > 1 || hasOtherSystemCopy
+                || (!isDemoMode && AppScanner.hasOtherRegisteredCopy(bundleID: apps[i].bundleID, at: apps[i].url))
         }
         let scannedIDs = Set(apps.map { $0.bundleID.lowercased() }.filter { !$0.hasPrefix("unknown.") })
         allInstalledBundleIDs = scannedIDs.union(systemInventoryBundleIDs)
@@ -1914,16 +2063,23 @@ public final class AppState: ObservableObject {
             isScanningStartup = false
             return
         }
+        startupScanGeneration += 1
+        let generation = startupScanGeneration
         isScanningStartup = true
         let guardCopy = safetyGuard
         let found = await Task.detached(priority: .userInitiated) {
             StartupScanner(safetyGuard: guardCopy).scanAll()
         }.value
+        guard generation == startupScanGeneration else { return }
         startupItems = found
         isScanningStartup = false
     }
 
     func toggleStartupItem(_ item: StartupItem, enable: Bool) async {
+        guard !preferencesUnavailable else {
+            showRemovalBlocked(l10n.preferencesLoadFailedWarning)
+            return
+        }
         guard !togglingStartupIDs.contains(item.id) else { return }
         togglingStartupIDs.insert(item.id)
         defer { togglingStartupIDs.remove(item.id) }
@@ -2038,6 +2194,8 @@ public final class AppState: ObservableObject {
             isScanningLeftovers = false
             return
         }
+        leftoverScanGeneration += 1
+        let generation = leftoverScanGeneration
         isScanningLeftovers = true
         let guardCopy = safetyGuard
         let ignored = preferences.ignoredLeftoverIDs
@@ -2050,11 +2208,12 @@ public final class AppState: ObservableObject {
             var found = scanner.scan(index: idx, inventory: inventory)
 
             let allURLs = found.flatMap { $0.files.map(\.url) }
-            let sizeMap = await sizerRef.sizes(of: allURLs, maxConcurrency: 6)
+            let sizes = await sizerRef.measurements(of: allURLs, maxConcurrency: 6)
             for gIdx in found.indices {
                 for fIdx in found[gIdx].files.indices {
                     let key = found[gIdx].files[fIdx].url.standardizedFileURL.path
-                    found[gIdx].files[fIdx].size = sizeMap[key] ?? 0
+                    found[gIdx].files[fIdx].size = sizes[key]?.bytes
+                    found[gIdx].files[fIdx].sizeIsPartial = sizes[key]?.isTruncated ?? true
                 }
             }
             found.sort { lhs, rhs in
@@ -2069,6 +2228,7 @@ public final class AppState: ObservableObject {
             return (found, idx)
         }.value
 
+        guard generation == leftoverScanGeneration else { return }
         libraryIndex = freshIndex
         leftoverGroups = groups
         isScanningLeftovers = false
@@ -2187,12 +2347,15 @@ public final class AppState: ObservableObject {
             isScanningExtensions = false
             return
         }
+        extensionScanGeneration += 1
+        let generation = extensionScanGeneration
         isScanningExtensions = true
         let guardCopy = safetyGuard
         let sizerRef = sizer
         let result = await Task.detached(priority: .userInitiated) {
             await ExtensionScanner(safetyGuard: guardCopy).scanAllAsync(sizer: sizerRef)
         }.value
+        guard generation == extensionScanGeneration else { return }
         extensionItems = result.items
         extensionsNeedFDAForBrowsers = result.needsFullDiskAccessForBrowsers
         blockedBrowserNames = result.blockedBrowserNames
@@ -2200,6 +2363,10 @@ public final class AppState: ObservableObject {
     }
 
     func toggleExtensionItem(_ item: ExtensionItem, enable: Bool) async {
+        guard !preferencesUnavailable else {
+            showRemovalBlocked(l10n.preferencesLoadFailedWarning)
+            return
+        }
         guard item.canToggle, !togglingExtensionIDs.contains(item.id) else { return }
         togglingExtensionIDs.insert(item.id)
         defer { togglingExtensionIDs.remove(item.id) }
@@ -2280,6 +2447,7 @@ public final class AppState: ObservableObject {
         guard item.canRemove, !isPerformingRemoval else { return }
         let isProtected = isURLProtectedByGuardOrDemo(item.path)
             || safetyGuard.matchesProtectedBundleID(item.identifier)
+            || (isDemoMode && (item.browserBundleID.map { safetyGuard.matchesProtectedBundleID($0) } ?? false))
             || (item.hostAppPath.map { isURLProtectedByGuardOrDemo($0) } ?? false)
         if isProtected {
             banner = OperationBanner(

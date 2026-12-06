@@ -429,7 +429,7 @@ func runAuditFixChecks(_ runner: CheckRunner) {
 
         let userFileBefore = mixed.files.first { !$0.isSystemScope }
         let sysFileBefore = mixed.files.first { $0.isSystemScope }
-        try runner.expectEqual(userFileBefore?.isSelected, true)
+        try runner.expectEqual(userFileBefore?.isSelected, false, "Unmatched app data starts unselected")
         try runner.expectEqual(sysFileBefore?.isSelected, false, "System-scope file must start unselected")
 
         // 1. Clicking 'High Only' must NOT select the system-scope file
@@ -1241,6 +1241,7 @@ func runAuditFixChecks(_ runner: CheckRunner) {
             SafeFileReader.sanitizeForDisplay(dirty),
             "/tmp/bad\\u{202E}txt.app\\u{0007}\\n\\u{2066}hidden"
         )
+        try runner.expect(SafeFileReader.sanitizeForDisplay("Evil\n.app") != SafeFileReader.sanitizeForDisplay(#"Evil\n.app"#))
         try runner.expect(SafeFileReader.sanitizeForDisplay("Evil\n.app") != "Evil.app",
                           "Control-char filename must remain visually distinct after sanitization")
 
@@ -1836,6 +1837,11 @@ func runAuditFixChecks(_ runner: CheckRunner) {
         let onDiskPref = try Data(contentsOf: bigPrefURL)
         try runner.expectEqual(onDiskPref.count, bigPrefPayload.utf8.count, "Original oversized preferences.json must remain intact")
 
+        let protectedFile = sandbox.appendingPathComponent("work.txt")
+        try Data("keep".utf8).write(to: protectedFile)
+        let fallbackGuard = SafetyGuard(homeDirectory: sandbox, userProtectionUnavailable: prefStore.isWriteBlockedDueToLoadError)
+        try runner.expect(!fallbackGuard.validateForRemoval(protectedFile).isAllowed)
+
         // Unreadable preferences.json (chmod 000) also activates write-block
         let unreadablePrefURL = sandbox.appendingPathComponent("unreadable-prefs.json")
         try Data("{\"protectedBundleIDs\":[\"com.acme.keep\"]}".utf8).write(to: unreadablePrefURL)
@@ -1847,7 +1853,7 @@ func runAuditFixChecks(_ runner: CheckRunner) {
         chmod(unreadablePrefURL.path, 0o600)
         try runner.expect(try String(contentsOf: unreadablePrefURL, encoding: .utf8).contains("com.acme.keep"))
 
-        // 2. MS-V09: Oversized CleanupHistoryStore (>4 MB) refuses overwrite on append() and clear()
+        // 2. Preserve oversized history during append; an explicit clear can reset it.
         let bigHistURL = sandbox.appendingPathComponent("history.json")
         let bigHistData = Data(repeating: 0x20, count: 4_200_000)
         try bigHistData.write(to: bigHistURL)
@@ -1859,8 +1865,37 @@ func runAuditFixChecks(_ runner: CheckRunner) {
             false,
             "append() must refuse overwriting oversized history.json"
         )
-        try runner.expectEqual(histStore.clear(), false, "clear() must refuse overwriting oversized history.json")
         try runner.expectEqual(try Data(contentsOf: bigHistURL).count, bigHistData.count)
+        try runner.expect(histStore.canResetUnreadableHistory)
+        try runner.expect(histStore.clear(), "An explicit clear must recover oversized regular history")
+        try runner.expect(!histStore.isWriteBlockedDueToLoadError)
+        for index in 0..<75 {
+            let paths = (0..<300).map { "/fixture/\($0)-" + String(repeating: "x", count: 500) }
+            try runner.expect(histStore.append(CleanupRecord(
+                actionTitle: "Record \(index)", mode: .trash, itemCount: paths.count, freedBytes: 1, removedPaths: paths
+            )))
+        }
+        let retained = histStore.load()
+        try runner.expectEqual(retained.first?.actionTitle, "Record 74")
+        try runner.expectEqual(retained.first?.itemCount, 300)
+        try runner.expect(retained.count < 75 && retained.count > 1)
+        try runner.expect(retained.allSatisfy { $0.removedPaths.count <= CleanupRecord.maxRecordedPaths })
+        try runner.expect(try Data(contentsOf: bigHistURL).count <= CleanupHistoryStore.maxBytes)
+
+        let brokenHistory = Data("{not json".utf8)
+        try brokenHistory.write(to: bigHistURL)
+        try runner.expectEqual(histStore.load(), [])
+        try runner.expect(histStore.canResetUnreadableHistory)
+        try runner.expect(!histStore.append(retained[0]))
+        try runner.expectEqual(try Data(contentsOf: bigHistURL), brokenHistory)
+        try runner.expect(histStore.clear())
+        try runner.expect(histStore.append(retained[0]))
+        let historyLink = sandbox.appendingPathComponent("history-link.json")
+        try fm.createSymbolicLink(at: historyLink, withDestinationURL: bigHistURL)
+        let linkedStore = CleanupHistoryStore(fileURL: historyLink)
+        _ = linkedStore.load()
+        try runner.expect(!linkedStore.canResetUnreadableHistory && !linkedStore.clear())
+        try runner.expectEqual(histStore.load().count, 1)
 
         // 3. MS-V09: >1 MB XML and binary plists produce clear truncated previews instead of blank nil
         let bigXMLPlist = sandbox.appendingPathComponent("big-xml.plist")
@@ -1908,6 +1943,15 @@ func runAuditFixChecks(_ runner: CheckRunner) {
         try runner.expect(!cachedAfterTrunc.value, "Truncated undercount MUST NOT be cached")
         try runner.expect(secondBytes.value > firstBytes.value && secondBytes.value == fullMeas.bytes, "Subsequent full sizing must return true full size")
         try runner.expect(cachedAfterFull.value, "Authoritative full measurement should be cached")
+
+        let unreadableDirectory = sandbox.appendingPathComponent("unreadable-size")
+        try fm.createDirectory(at: unreadableDirectory, withIntermediateDirectories: false)
+        try Data("data".utf8).write(to: unreadableDirectory.appendingPathComponent("hidden.dat"))
+        if geteuid() != 0 {
+            chmod(unreadableDirectory.path, 0o000)
+            defer { chmod(unreadableDirectory.path, 0o700) }
+            try runner.expect(DirectorySizer.measureSizeSync(of: unreadableDirectory).isTruncated)
+        }
 
         // 5. MS-V01: PrivilegedExecutor checks regular files for root-owned-trash AND surfaces stranded staging path
         let sg = SafetyGuard(homeDirectory: sandbox)

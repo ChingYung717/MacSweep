@@ -248,7 +248,7 @@ struct LeftoversView: View {
 
             Spacer(minLength: 4)
 
-            Text(ByteFormatter.format(group.totalSize))
+            Text((group.files.contains(where: \.sizeIsPartial) ? "≥ " : "") + ByteFormatter.format(group.totalSize))
                 .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(palette.secondaryText)
                 .monospacedDigit()
@@ -357,7 +357,7 @@ struct LeftoversView: View {
                     Text(l10n.t("残留文件扫描", "Remaining Leftover Files"))
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(palette.primaryText)
-                    Text(l10n.t("已自动排除所有 Apple 系统组件与常见开发工具目录。点击左侧任意分组核对路径，或直接清理勾选的高置信度残留。", "Apple system files and developer toolchains are automatically protected. Inspect any group on the left or clean checked high-confidence leftovers."))
+                    Text(l10n.t("请先核对路径。未在应用清单中找到对应应用，并不能证明这些数据已弃用。", "Review the paths before cleanup. An app can still use these files even if it does not appear in the app inventory."))
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.secondaryText)
                         .multilineTextAlignment(.center)
